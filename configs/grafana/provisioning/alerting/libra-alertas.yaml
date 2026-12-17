@@ -1,0 +1,508 @@
+# =============================================================================
+# Libra Pulse — Reglas de aviso de las alertas de LIBRA (PKALRT) (provisionadas)
+# =============================================================================
+# Métricas alrt_* de configs/oracle/oracle-metrics.toml. Sin datos = OK: sin las
+# tablas ALRT_* concedidas o sin alertas, no hay avisos.
+# Etiquetas: origen=libra-alertas, severidad y tipo_alerta
+# (ALRT_ALERTAS.TAREA_PROGRAMADA de la alerta; "-" en las del motor y la
+# cola). No se llama "tipo": en galileo, lisa y sondas, "tipo" es la
+# categoría del aviso para enrutarlo (errores, lentitud...).
+# Producción: el mismo criterio que pkentorno.es_bbdd_pruebas sobre
+# MENU_PARAM.CODIGO_INSTALACION_ERP, aquí con el label libra_codigo_instalacion
+# (codigo_instalacion_erp de oracle-databases.yaml): pruebas si empieza por "t"
+# o contiene ":9"; sin código no se sabe y la regla no salta.
+# Para desactivar una regla: "isPaused": true en este fichero.
+# =============================================================================
+{
+  "apiVersion": 1,
+  "groups": [
+    {
+      "orgId": 1,
+      "name": "libra-alertas",
+      "folder": "Oracle",
+      "interval": "1m",
+      "rules": [
+        {
+          "uid": "libra-alerta-umbral",
+          "title": "Alertas LIBRA: alerta por encima de su umbral",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "A",
+                "expr": "max by (cdb, database, libra_codigo_instalacion, alerta, tipo_alerta) (label_replace(max by (cdb, database, libra_codigo_instalacion, alerta, tipo) ((oracledb_alrt_ejecucion_segundos - oracledb_alrt_ejecucion_umbral_segundos > 0 and oracledb_alrt_ejecucion_umbral_segundos > 0) or (oracledb_alrt_ultima_segundos - oracledb_alrt_ultima_umbral_segundos > 0 and oracledb_alrt_ultima_umbral_segundos > 0 and time() - oracledb_alrt_ultima_fecha < 86400)), \"tipo_alerta\", \"$1\", \"tipo\", \"(.*)\"))",
+                "instant": true,
+                "range": false,
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "reduce",
+                "expression": "A",
+                "reducer": "last",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "for": "1m",
+          "annotations": {
+            "summary": "La alerta {{ $labels.alerta }} (tipo {{ $labels.tipo_alerta }}) de {{ $labels.database }} supera en {{ $values.B.Value | printf \"%.0f\" }} s su umbral SEGUNDOS_ALERTA_X_TIEMP_EXC.",
+            "description": "En ejecución ahora o en su última ejecución de las últimas 24 h. Detalle en el dashboard Oracle · Alertas LIBRA."
+          },
+          "labels": {
+            "origen": "libra-alertas",
+            "severidad": "aviso"
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "libra-alerta-huerfana",
+          "title": "Alertas LIBRA: alerta EN PROCESO sin sesión",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "A",
+                "expr": "max by (cdb, database, libra_codigo_instalacion, alerta, tipo_alerta) (label_replace(max by (cdb, database, libra_codigo_instalacion, alerta, tipo) (oracledb_alrt_ejecucion_huerfanas), \"tipo_alerta\", \"$1\", \"tipo\", \"(.*)\"))",
+                "instant": true,
+                "range": false,
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "reduce",
+                "expression": "A",
+                "reducer": "last",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "for": "5m",
+          "annotations": {
+            "summary": "La alerta {{ $labels.alerta }} (tipo {{ $labels.tipo_alerta }}) de {{ $labels.database }} sigue EN PROCESO en ALRT_ALERTAS_COLA sin ninguna sesión que la ejecute.",
+            "description": "La sesión que la procesaba ha muerto sin limpiar la cola. En RAC, revisar si corre en otra instancia."
+          },
+          "labels": {
+            "origen": "libra-alertas",
+            "severidad": "aviso"
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "libra-alertas-cola",
+          "title": "Alertas LIBRA: cola del motor atascada",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "A",
+                "expr": "max by (cdb, database, libra_codigo_instalacion, grupo) (oracledb_alrt_cola_antiguedad_segundos{modo=\"motor\"})",
+                "instant": true,
+                "range": false,
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "reduce",
+                "expression": "A",
+                "reducer": "last",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        600
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "for": "1m",
+          "annotations": {
+            "summary": "La ejecución más vieja de la cola del motor de alertas de {{ $labels.database }} (grupo {{ $labels.grupo }}) lleva {{ $values.B.Value | printf \"%.0f\" }} s esperando."
+          },
+          "labels": {
+            "origen": "libra-alertas",
+            "severidad": "aviso",
+            "tipo_alerta": "-"
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "libra-alertas-motor-parado",
+          "title": "Alertas LIBRA: motor de alertas parado (producción)",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "A",
+                "expr": "max by (cdb, database, libra_codigo_instalacion) (oracledb_alrt_motor_jobs_motor{libra_codigo_instalacion!~\"t.*|.*:9.*|\"} == bool 0)",
+                "instant": true,
+                "range": false,
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "reduce",
+                "expression": "A",
+                "reducer": "last",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "for": "5m",
+          "annotations": {
+            "summary": "El motor de alertas de {{ $labels.database }} está parado: no hay ningún job JOB_ALERTAS habilitado.",
+            "description": "Solo en producción, con el criterio de pkentorno.es_bbdd_pruebas sobre codigo_instalacion_erp: no salta si empieza por t, si contiene :9 o si la BD no tiene codigo_instalacion_erp en oracle-databases.yaml."
+          },
+          "labels": {
+            "origen": "libra-alertas",
+            "severidad": "critico",
+            "tipo_alerta": "-"
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "libra-alerta-sin-job",
+          "title": "Alertas LIBRA: alerta de tiempo real sin su job",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "A",
+                "expr": "max by (cdb, database, libra_codigo_instalacion, alerta, tipo_alerta) (label_replace((max by (cdb, database, libra_codigo_instalacion, alerta, tipo) (oracledb_alrt_sin_job_activa == 1) or max by (cdb, database, libra_codigo_instalacion, alerta, tipo) (oracledb_alrt_sin_job_activa_produccion{libra_codigo_instalacion!~\"t.*|.*:9.*|\"} == 1)) and on (database, libra_codigo_instalacion) (max by (database, libra_codigo_instalacion) (oracledb_alrt_motor_jobs_motor) > 0), \"tipo_alerta\", \"$1\", \"tipo\", \"(.*)\"))",
+                "instant": true,
+                "range": false,
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "reduce",
+                "expression": "A",
+                "reducer": "last",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "for": "5m",
+          "annotations": {
+            "summary": "La alerta de tiempo real {{ $labels.alerta }} (tipo {{ $labels.tipo_alerta }}) de {{ $labels.database }} está activa pero no tiene su JOB_ALERTA_{{ $labels.alerta }} habilitado.",
+            "description": "Solo con el motor en marcha. No cuentan las marcadas para no arrancar ni parar con el motor (REARRANCAR_TIEMPO_REAL = B) ni las de ACTIVA = P fuera de producción."
+          },
+          "labels": {
+            "origen": "libra-alertas",
+            "severidad": "aviso"
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "libra-alerta-errores",
+          "title": "Alertas LIBRA: ejecuciones con error",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "A",
+                "expr": "max by (cdb, database, libra_codigo_instalacion, alerta, tipo_alerta) (label_replace(max by (cdb, database, libra_codigo_instalacion, alerta, tipo) (oracledb_alrt_errores_ejecuciones), \"tipo_alerta\", \"$1\", \"tipo\", \"(.*)\"))",
+                "instant": true,
+                "range": false,
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "reduce",
+                "expression": "A",
+                "reducer": "last",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "for": "0s",
+          "annotations": {
+            "summary": "{{ if eq $labels.alerta \"0\" }}El motor de alertas{{ else }}La alerta {{ $labels.alerta }} (tipo {{ $labels.tipo_alerta }}){{ end }} de {{ $labels.database }} tiene {{ $values.B.Value | printf \"%.0f\" }} ejecuciones con error en la última hora (ALRT_ERRORES_LOG)."
+          },
+          "labels": {
+            "origen": "libra-alertas",
+            "severidad": "aviso"
+          },
+          "isPaused": false
+        }
+      ]
+    }
+  ]
+}

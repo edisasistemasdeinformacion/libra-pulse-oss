@@ -1,0 +1,183 @@
+# =============================================================================
+# Libra Pulse — Reglas de alerta de los logs de Galileo (provisionadas)
+# =============================================================================
+# Picos de líneas ERROR/FATAL por servicio Galileo en Loki. Cubren los logs del
+# agente Java (OTLP, job=gal_*) y los de fichero gal_*.log (job=galileo-app):
+# en los dos casos Loki rellena service_name con el nombre del servicio.
+# Umbrales con LATEST como referencia (16-12-2026): 82 errores en 24 h, como
+# mucho 20 en 5 minutos. Se ajustan en cada instalación si hace falta.
+# Sin datos = OK: sin servicios Galileo o sin errores no hay alerta.
+# Los canales de notificación (correo, Teams...) se configuran en cada
+# instalación, igual que los de Oracle.
+# =============================================================================
+{
+  "apiVersion": 1,
+  "groups": [
+    {
+      "orgId": 1,
+      "name": "galileo-logs",
+      "folder": "Galileo",
+      "interval": "1m",
+      "rules": [
+        {
+          "uid": "galileo-errores-log-pico",
+          "title": "Galileo: pico de errores en los logs",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "loki",
+              "model": {
+                "refId": "A",
+                "expr": "sum by (service_name) (count_over_time({service_name=~\"gal_.*\", level=~\"ERROR|FATAL\"}[5m]))",
+                "queryType": "range",
+                "intervalMs": 60000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "reduce",
+                "expression": "A",
+                "reducer": "last",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        25
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "for": "5m",
+          "annotations": {
+            "summary": "{{ $labels.service_name }} lleva más de 25 errores cada 5 minutos ({{ $values.B.Value }} en los últimos 5).",
+            "description": "Detalle en el dashboard Galileo · Servicios & Métricas, fila «Errores & Alertas»: patrones de error y enlace a la traza."
+          },
+          "labels": {
+            "origen": "galileo",
+            "severidad": "aviso",
+            "tipo": "errores_log"
+          }
+        },
+        {
+          "uid": "galileo-errores-log-avalancha",
+          "title": "Galileo: avalancha de errores en los logs",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "loki",
+              "model": {
+                "refId": "A",
+                "expr": "sum by (service_name) (count_over_time({service_name=~\"gal_.*\", level=~\"ERROR|FATAL\"}[5m]))",
+                "queryType": "range",
+                "intervalMs": 60000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "reduce",
+                "expression": "A",
+                "reducer": "last",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        100
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "for": "2m",
+          "annotations": {
+            "summary": "{{ $labels.service_name }} escribe más de 100 errores cada 5 minutos ({{ $values.B.Value }} en los últimos 5): el servicio está fallando de forma continua.",
+            "description": "Detalle en el dashboard Galileo · Servicios & Métricas, fila «Errores & Alertas»: patrones de error y enlace a la traza."
+          },
+          "labels": {
+            "origen": "galileo",
+            "severidad": "critico",
+            "tipo": "errores_log"
+          }
+        }
+      ]
+    }
+  ]
+}

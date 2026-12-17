@@ -1,0 +1,411 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Configuración de BD Oracle - Pulse</title>
+<style>
+  body { font-family: Segoe UI, Arial, sans-serif; background: #f5f6f8; color: #222; margin: 0; }
+  main { max-width: 900px; margin: 0 auto; padding: 24px 16px 48px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  h2 { font-size: 16px; margin: 0 0 12px; }
+  a { color: #1a5fb4; }
+  .sub { color: #555; margin: 0 0 20px; font-size: 14px; }
+  .caja { background: #fff; border: 1px solid #d5d8de; border-radius: 6px; padding: 16px; margin-bottom: 16px; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid #e6e8ec; }
+  th { color: #555; font-weight: 600; }
+  .vacio { color: #666; padding: 12px 6px; }
+  button { font: inherit; padding: 6px 12px; border: 1px solid #b8bcc4; background: #fff; border-radius: 4px; cursor: pointer; }
+  button:hover { background: #eef0f3; }
+  button.principal { background: #1a5fb4; border-color: #1a5fb4; color: #fff; }
+  button.principal:hover { background: #164f96; }
+  button:disabled { opacity: .5; cursor: default; }
+  .acciones { display: flex; gap: 8px; align-items: center; margin-top: 12px; }
+  .acciones .espacio { flex: 1; }
+  .fila { display: flex; align-items: center; margin-bottom: 10px; gap: 8px; }
+  .fila label { width: 160px; font-size: 14px; }
+  .fila input[type=text], .fila input[type=password] { flex: 1; font: inherit; padding: 6px 8px; border: 1px solid #b8bcc4; border-radius: 4px; }
+  .nota { color: #666; font-size: 12px; }
+  .ok { color: #1b7a3a; }
+  .ko { color: #b3261e; }
+  .gris { color: #777; }
+  #mensaje { margin: 12px 0 0; font-size: 14px; white-space: pre-wrap; }
+  #resultado-prueba { margin-top: 8px; font-size: 14px; white-space: pre-wrap; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <p><a href="/">Volver a Pulse</a></p>
+  <h1>Configuración de BD Oracle</h1>
+  <p class="sub">Bases de datos Oracle de las que Pulse recoge métricas. Los cambios se aplican sin reiniciar Pulse.</p>
+
+  <div class="caja">
+    <table>
+      <thead>
+        <tr><th>Nombre</th><th>Servicio (host:puerto/servicio)</th><th>Usuario</th><th>Estado</th><th></th></tr>
+      </thead>
+      <tbody id="lista"></tbody>
+    </table>
+    <div class="acciones">
+      <button type="button" id="añadir">+ Añadir BD</button>
+      <span class="espacio"></span>
+      <button type="button" id="ahora-no">Ahora no</button>
+      <button type="button" id="guardar" class="principal">Guardar y aplicar</button>
+    </div>
+    <p id="mensaje" role="status"></p>
+  </div>
+
+  <div class="caja" id="editor" hidden>
+    <h2 id="editor-titulo">Editar BD</h2>
+    <div class="fila"><label for="f-nombre">Nombre</label><input type="text" id="f-nombre" autocomplete="off"><span class="nota">etiqueta "database" en Grafana: minúsculas, números y _</span></div>
+    <div class="fila"><label for="f-url">Servicio</label><input type="text" id="f-url" autocomplete="off" placeholder="host:1521/SERVICIO"></div>
+    <div class="fila"><label for="f-username">Usuario</label><input type="text" id="f-username" autocomplete="off"></div>
+    <div class="fila"><label for="f-password">Contraseña</label><input type="password" id="f-password" autocomplete="new-password"></div>
+    <div class="fila"><label for="f-cdb">CDB</label><input type="text" id="f-cdb" autocomplete="off"><span class="nota">opcional, PDB del mismo CDB</span></div>
+    <div class="fila"><label>Tipo</label>
+      <label><input type="radio" name="f-tipo" value="" checked> PDB / BD</label>
+      <label><input type="radio" name="f-tipo" value="cdb"> Conexión C## a CDB$ROOT</label>
+    </div>
+    <div class="fila"><label for="f-codigo">Código instalación</label><input type="text" id="f-codigo" autocomplete="off" placeholder="110001:90647"><span class="nota">opcional</span></div>
+    <div class="acciones">
+      <button type="button" id="probar">Probar conexión</button>
+      <span class="espacio"></span>
+      <button type="button" id="cancelar-edicion">Cancelar</button>
+      <button type="button" id="aceptar-edicion" class="principal">Aceptar</button>
+    </div>
+    <div id="resultado-prueba"></div>
+  </div>
+</main>
+
+<script>
+(function () {
+  "use strict";
+  // Lista de trabajo: cada elemento es la BD tal como la devuelve api/bd
+  // (sin contraseña) más los campos editados. Nada se guarda hasta "Guardar y aplicar".
+  var bases = [];
+  var codigoSugerido = "";
+  var editando = null;      // índice en 'bases', o -1 si es una BD nueva
+  var estado = null;        // {nombre: 0|1} tras guardar
+  // versión del fichero que se ha cargado (api/bd): el servidor rechaza el
+  // guardado (409) si ha cambiado entre medias. null = la carga ha fallado y no
+  // se puede guardar: una lista vacía por error borraría la configuración.
+  var version = null;
+
+  var $ = function (id) { return document.getElementById(id); };
+
+  function mensaje(texto, clase) {
+    var m = $("mensaje");
+    m.textContent = texto || "";
+    m.className = clase || "";
+  }
+
+  function celda(fila, texto, clase) {
+    var td = document.createElement("td");
+    td.textContent = texto;
+    if (clase) { td.className = clase; }
+    fila.appendChild(td);
+    return td;
+  }
+
+  function boton(texto, accion) {
+    var b = document.createElement("button");
+    b.type = "button";
+    b.textContent = texto;
+    b.addEventListener("click", accion);
+    return b;
+  }
+
+  function pintarLista() {
+    var cuerpo = $("lista");
+    cuerpo.textContent = "";
+    if (bases.length === 0) {
+      var tr = document.createElement("tr");
+      // sin versión la lista no se ha podido leer: no es que esté vacía
+      var td = celda(tr, version === null ? "No se ha podido leer la configuración guardada."
+                                          : "No hay bases de datos configuradas.", "vacio");
+      td.colSpan = 5;
+      cuerpo.appendChild(tr);
+      return;
+    }
+    bases.forEach(function (b, i) {
+      var tr = document.createElement("tr");
+      celda(tr, b.nombre);
+      celda(tr, b.url || "");
+      celda(tr, b.username || "");
+      if (estado === null) {
+        celda(tr, "-", "gris");
+      } else if (!(b.nombre in estado)) {
+        celda(tr, "● sin datos", "gris");
+      } else if (estado[b.nombre] === 1) {
+        celda(tr, "● OK", "ok");
+      } else {
+        celda(tr, "● sin conexión", "ko");
+      }
+      var acc = document.createElement("td");
+      acc.appendChild(boton("Editar", function () { abrirEditor(i); }));
+      acc.appendChild(document.createTextNode(" "));
+      acc.appendChild(boton("Quitar", function () {
+        bases.splice(i, 1);
+        cerrarEditor();
+        pintarLista();
+      }));
+      tr.appendChild(acc);
+      cuerpo.appendChild(tr);
+    });
+  }
+
+  function abrirEditor(indice) {
+    editando = indice;
+    var b = indice >= 0 ? bases[indice] : { tipo: "", codigo_instalacion_erp: bases.length === 0 ? codigoSugerido : "" };
+    $("editor-titulo").textContent = indice >= 0 ? "Editar BD" : "Añadir BD";
+    $("f-nombre").value = b.nombre || "";
+    $("f-url").value = b.url || "";
+    $("f-username").value = b.username || "";
+    $("f-password").value = b.password || "";
+    var pw = $("f-password");
+    if (b.password_variable) {
+      pw.placeholder = "variable de entorno " + b.password_variable + " (vacío = mantener)";
+    } else if (b.tiene_password && !b.password) {
+      pw.placeholder = "(sin cambios; obligatoria si cambias la URL o el usuario)";
+    } else {
+      pw.placeholder = "";
+    }
+    $("f-cdb").value = b.cdb || "";
+    $("f-codigo").value = b.codigo_instalacion_erp || "";
+    var radios = document.getElementsByName("f-tipo");
+    for (var k = 0; k < radios.length; k++) { radios[k].checked = radios[k].value === (b.tipo || ""); }
+    $("resultado-prueba").textContent = "";
+    $("editor").hidden = false;
+    $("f-nombre").focus();
+  }
+
+  function cerrarEditor() {
+    editando = null;
+    $("editor").hidden = true;
+  }
+
+  function tipoElegido() {
+    var radios = document.getElementsByName("f-tipo");
+    for (var k = 0; k < radios.length; k++) { if (radios[k].checked) { return radios[k].value; } }
+    return "";
+  }
+
+  // Lee el formulario; 'nombre_original' identifica la BD existente que se edita.
+  function leerFormulario() {
+    var d = {
+      nombre: $("f-nombre").value.trim(),
+      url: $("f-url").value.trim(),
+      username: $("f-username").value.trim(),
+      password: $("f-password").value,
+      cdb: $("f-cdb").value.trim(),
+      tipo: tipoElegido(),
+      codigo_instalacion_erp: $("f-codigo").value.trim()
+    };
+    if (editando !== null && editando >= 0) {
+      d.nombre_original = bases[editando].nombre_original || bases[editando].nombre;
+    }
+    return d;
+  }
+
+  // La contraseña guardada solo vale con la url y el usuario guardados: si
+  // cambia alguno, hay que escribirla (el servidor también lo rechaza).
+  function faltaPassword(d, anterior) {
+    return d.password === "" && anterior.tiene_password === true &&
+      typeof anterior.url_guardada === "string" &&
+      (d.url !== anterior.url_guardada || d.username !== anterior.username_guardado);
+  }
+
+  // Devuelve false si el formulario no se puede aceptar (se queda abierto).
+  function aceptarEdicion() {
+    var d = leerFormulario();
+    var anterior = editando >= 0 ? bases[editando] : {};
+    if (faltaPassword(d, anterior)) {
+      var salida = $("resultado-prueba");
+      salida.className = "ko";
+      salida.textContent = "Escribe la contraseña: has cambiado la URL o el usuario.";
+      $("f-password").focus();
+      return false;
+    }
+    // se conserva lo que el formulario no muestra (tiene_password, claves ocultas...)
+    var nueva = Object.assign({}, anterior, d);
+    if (d.password !== "") { nueva.tiene_password = true; delete nueva.password_variable; }
+    if (editando >= 0) { bases[editando] = nueva; } else { bases.push(nueva); }
+    cerrarEditor();
+    pintarLista();
+    return true;
+  }
+
+  function post(ruta, datos) {
+    return fetch(ruta, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(datos)
+    }).then(function (r) {
+      if (r.status === 401) { return { ok: false, sesionCaducada: true, errores: [] }; }
+      return r.json().then(function (j) { return j; }, function () {
+        return { ok: false, errores: ["Respuesta no válida del servidor (" + r.status + ")."] };
+      });
+    });
+  }
+
+  function probar() {
+    var d = leerFormulario();
+    var salida = $("resultado-prueba");
+    salida.className = "";
+    salida.textContent = "Probando...";
+    $("probar").disabled = true;
+    post("api/probar", d).then(function (r) {
+      $("probar").disabled = false;
+      if (r.ok) {
+        var t = "Conectado. Oracle " + (r.version || "?") + (r.contenedor ? ", PDB " + r.contenedor : "") + ".";
+        if (r.faltan && r.faltan.length) { t += " Faltan grants: " + r.faltan.join(", "); }
+        if (r.avisos && r.avisos.length) { t += "\n" + r.avisos.join("\n"); }
+        salida.className = r.faltan && r.faltan.length ? "ko" : "ok";
+        salida.textContent = t;
+      } else {
+        salida.className = "ko";
+        salida.textContent = r.error || (r.errores || []).join("\n") || "No se pudo conectar.";
+      }
+    }, function (e) {
+      $("probar").disabled = false;
+      salida.className = "ko";
+      salida.textContent = "Error de comunicación: " + e;
+    });
+  }
+
+  // Solo los campos que entiende el servidor (todos texto); tiene_password y demás
+  // son datos de presentación.
+  function paraEnviar(b) {
+    var o = {};
+    ["nombre", "nombre_original", "url", "username", "password", "cdb", "tipo", "codigo_instalacion_erp"].forEach(function (k) {
+      if (typeof b[k] === "string") { o[k] = b[k]; }
+    });
+    return o;
+  }
+
+  function guardar() {
+    if (version === null) {
+      mensaje("No se ha podido cargar la configuración actual: recarga la página antes de guardar.", "ko");
+      return;
+    }
+    if (editando !== null && !aceptarEdicion()) {
+      mensaje("Escribe la contraseña: has cambiado la URL o el usuario.", "ko");
+      return;
+    }
+    var datos = { bases: bases.map(paraEnviar), version: version };
+    if (bases.length === 0) {
+      if (!window.confirm("No queda ninguna base de datos: se borrará toda la configuración de Oracle de Pulse. ¿Continuar?")) {
+        return;
+      }
+      datos.vaciar = true;
+    }
+    mensaje("Guardando...", "");
+    $("guardar").disabled = true;
+    post("api/guardar", datos).then(function (r) {
+      $("guardar").disabled = false;
+      if (r.sesionCaducada) { errorDeCarga(true); return; }
+      if (!r.ok) {
+        mensaje((r.errores || ["No se pudo guardar."]).join("\n"), "ko");
+        return;
+      }
+      var t = "Configuración guardada y aplicada.";
+      if (r.avisos && r.avisos.length) { t += "\nAvisos: " + r.avisos.join("; "); }
+      mensaje(t, "ok");
+      // tras guardar se recarga la lista (las contraseñas ya no se muestran) y,
+      // pasados 10 s, se consulta el estado del exporter
+      cargar(false).then(function () {
+        setTimeout(consultarEstado, 10000);
+      });
+    }, function (e) {
+      $("guardar").disabled = false;
+      mensaje("Error de comunicación: " + e, "ko");
+    });
+  }
+
+  function consultarEstado() {
+    fetch("api/estado").then(function (r) { return r.json(); }).then(function (j) {
+      estado = j || {};
+      pintarLista();
+    }, function () {
+      estado = {};
+      pintarLista();
+    });
+  }
+
+  function ahoraNo() {
+    post("api/omitir", {}).then(function (r) {
+      if (r.ok) { window.location.href = "/"; } else { mensaje((r.errores || ["No se pudo omitir."]).join("\n"), "ko"); }
+    }, function (e) { mensaje("Error de comunicación: " + e, "ko"); });
+  }
+
+  // La carga ha fallado: no se toca la lista que hubiera y no se deja guardar
+  // (una lista vacía o vieja pisaría la configuración). Con 401 la sesión ha
+  // caducado; nginx también puede mandar a /login con una redirección.
+  function errorDeCarga(sesionCaducada, detalle) {
+    version = null;
+    $("guardar").disabled = true;
+    var m = $("mensaje");
+    m.className = "ko";
+    m.textContent = "";
+    if (sesionCaducada) {
+      var a = document.createElement("a");
+      a.href = "/login";
+      a.textContent = "vuelve a entrar";
+      m.appendChild(document.createTextNode("Tu sesión ha caducado: "));
+      m.appendChild(a);
+      m.appendChild(document.createTextNode(". La configuración guardada no se ha perdido."));
+    } else {
+      m.textContent = "No se ha podido cargar la configuración (" + detalle + "). " +
+        "La configuración guardada no se ha perdido. Recarga la página para volver a " +
+        "intentarlo; mientras tanto no se puede guardar.";
+    }
+    pintarLista();
+  }
+
+  function cargar(inicial) {
+    version = null;
+    $("guardar").disabled = true;
+    return fetch("api/bd").then(function (r) {
+      if (r.status === 401 || (r.redirected && new URL(r.url).pathname === "/login")) {
+        errorDeCarga(true);
+        return;
+      }
+      if (!r.ok) {
+        errorDeCarga(false, "el servidor ha respondido " + r.status);
+        return;
+      }
+      return r.json().then(function (j) {
+        if (!j || !Array.isArray(j.bases) || typeof j.version !== "string") {
+          errorDeCarga(false, "respuesta no válida del servidor");
+          return;
+        }
+        bases = j.bases;
+        // url y usuario con los que vale la contraseña guardada (ver faltaPassword)
+        bases.forEach(function (b) { b.url_guardada = b.url || ""; b.username_guardado = b.username || ""; });
+        version = j.version;
+        codigoSugerido = j.codigo_sugerido || "";
+        estado = null;
+        $("guardar").disabled = false;
+        pintarLista();
+        if (inicial) { consultarEstado(); }
+      }, function () {
+        errorDeCarga(false, "respuesta no válida del servidor");
+      });
+    }, function (e) {
+      errorDeCarga(false, "error de comunicación: " + e);
+    });
+  }
+
+  $("añadir").addEventListener("click", function () { abrirEditor(-1); });
+  $("probar").addEventListener("click", probar);
+  $("aceptar-edicion").addEventListener("click", aceptarEdicion);
+  $("cancelar-edicion").addEventListener("click", cerrarEditor);
+  $("guardar").addEventListener("click", guardar);
+  $("ahora-no").addEventListener("click", ahoraNo);
+  cargar(true);
+})();
+</script>
+</body>
+</html>

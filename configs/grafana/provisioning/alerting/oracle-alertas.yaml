@@ -1,0 +1,664 @@
+# =============================================================================
+# Libra Pulse — Reglas de alerta de Oracle (provisionadas)
+# =============================================================================
+# Sin datos = OK: en instalaciones sin Oracle configurado no hay alertas.
+# Si el exporter muere, oracledb_up desaparece: lo cubre oracle-exporter-caido
+# con la serie up{job="oracle"} de Prometheus (solo existe con Oracle activado).
+# El tablespace UNDO no se vigila: con retención automática suele estar lleno
+# de extents caducables sin que sea un problema.
+# Etiquetas: origen=oracle, severidad y, de la serie, cdb,
+# libra_codigo_instalacion y database (procesos: solo cdb; exporter caído:
+# ninguna). Producción: tablespace, bloqueos y sesiones solo saltan en BD de
+# producción, con el criterio de pkentorno.es_bbdd_pruebas sobre
+# libra_codigo_instalacion (pruebas si empieza por "t" o contiene ":9"; sin
+# código, no salta). Las demás valen para todas: miden a Pulse o a la
+# instancia compartida. Detalle en la description de cada regla.
+# Error al evaluar (p. ej. el plugin del origen de datos aún no está
+# registrado al arrancar Grafana): KeepLast, mantiene el estado anterior.
+# Los canales de notificación (correo, Teams...) se configuran en cada
+# instalación: tarea manual (docs/oracle/metricas-oracle-pulse.md).
+# =============================================================================
+{
+  "apiVersion": 1,
+  "groups": [
+    {
+      "orgId": 1,
+      "name": "oracle",
+      "folder": "Oracle",
+      "interval": "1m",
+      "rules": [
+        {
+          "uid": "oracle-bd-caida",
+          "title": "Oracle: la BD no responde",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "A",
+                "expr": "min by (cdb, libra_codigo_instalacion, database) (oracledb_up)",
+                "instant": true,
+                "range": false,
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "reduce",
+                "expression": "A",
+                "reducer": "last",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "lt",
+                      "params": [
+                        1
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "for": "1m",
+          "annotations": {
+            "summary": "Pulse no puede consultar la BD {{ $labels.database }}.",
+            "description": "En todas las BD, también las de pruebas: sin conexión, Pulse no ve nada de ella."
+          },
+          "labels": {
+            "origen": "oracle",
+            "severidad": "critico"
+          }
+        },
+        {
+          "uid": "oracle-exporter-caido",
+          "title": "Oracle: el exporter no responde",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "A",
+                "expr": "min by (instance) (up{job=\"oracle\"})",
+                "instant": true,
+                "range": false,
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "reduce",
+                "expression": "A",
+                "reducer": "last",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "lt",
+                      "params": [
+                        1
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "for": "2m",
+          "annotations": {
+            "summary": "El exporter de Oracle de Pulse no responde: no se están leyendo métricas de ninguna BD. Revisar /var/log/supervisor/oracle-exporter.* y la sintaxis de oracle-databases.yaml.",
+            "description": "En todas las instalaciones: sin exporter, Pulse no lee ninguna BD."
+          },
+          "labels": {
+            "origen": "oracle",
+            "severidad": "critico"
+          }
+        },
+        {
+          "uid": "oracle-tablespace-lleno",
+          "title": "Oracle: tablespace por encima del 90 %",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "A",
+                "expr": "max by (cdb, libra_codigo_instalacion, database, tablespace) (oracledb_tablespace_usado_pct{tipo!~\"TEMPORARY|UNDO\", libra_codigo_instalacion!~\"t.*|.*:9.*|\"})",
+                "instant": true,
+                "range": false,
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "reduce",
+                "expression": "A",
+                "reducer": "last",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        90
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "for": "10m",
+          "annotations": {
+            "summary": "El tablespace {{ $labels.tablespace }} de {{ $labels.database }} supera el 90 % de su máximo.",
+            "description": "Solo en producción (criterio de pkentorno.es_bbdd_pruebas sobre libra_codigo_instalacion): en las BD de pruebas los tablespaces suelen ir justos sin que sea un problema."
+          },
+          "labels": {
+            "origen": "oracle",
+            "severidad": "aviso"
+          }
+        },
+        {
+          "uid": "oracle-bloqueo-largo",
+          "title": "Oracle: sesión bloqueada más de 5 minutos",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "A",
+                "expr": "max by (cdb, libra_codigo_instalacion, database) (oracledb_bloqueos_max_segundos{libra_codigo_instalacion!~\"t.*|.*:9.*|\"})",
+                "instant": true,
+                "range": false,
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "reduce",
+                "expression": "A",
+                "reducer": "last",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        300
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "for": "1m",
+          "annotations": {
+            "summary": "Hay sesiones bloqueadas más de 5 minutos en {{ $labels.database }}.",
+            "description": "Solo en producción: en pruebas, una sesión de depuración parada en un breakpoint bloquea sin que sea un problema."
+          },
+          "labels": {
+            "origen": "oracle",
+            "severidad": "aviso"
+          }
+        },
+        {
+          "uid": "oracle-sesiones-limite",
+          "title": "Oracle: sesiones por encima del 90 % del límite",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "A",
+                "expr": "max by (cdb, libra_codigo_instalacion, database) (100 * oracledb_limites_sesiones{libra_codigo_instalacion!~\"t.*|.*:9.*|\"} / oracledb_limites_sesiones_limite{libra_codigo_instalacion!~\"t.*|.*:9.*|\"})",
+                "instant": true,
+                "range": false,
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "reduce",
+                "expression": "A",
+                "reducer": "last",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        90
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "for": "5m",
+          "annotations": {
+            "summary": "{{ $labels.database }} supera el 90 % del parámetro sessions.",
+            "description": "Solo en producción: en pruebas el parámetro sessions suele ir ajustado a propósito."
+          },
+          "labels": {
+            "origen": "oracle",
+            "severidad": "aviso"
+          }
+        },
+        {
+          "uid": "oracle-procesos-limite",
+          "title": "Oracle: procesos por encima del 90 % del límite",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "A",
+                "expr": "max by (cdb) (100 * oracledb_limites_procesos / oracledb_limites_procesos_limite)",
+                "instant": true,
+                "range": false,
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "reduce",
+                "expression": "A",
+                "reducer": "last",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        90
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "for": "5m",
+          "annotations": {
+            "summary": "La instancia del CDB {{ $labels.cdb }} supera el 90 % del parámetro processes.",
+            "description": "En todas: processes es de la instancia y la comparten todos los PDB del CDB, también los de producción."
+          },
+          "labels": {
+            "origen": "oracle",
+            "severidad": "aviso"
+          }
+        },
+        {
+          "uid": "oracle-alertlog-critico",
+          "title": "Oracle: error crítico en el alert.log",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "loki",
+              "model": {
+                "refId": "A",
+                "expr": "sum by (cdb, libra_codigo_instalacion, database, ora) (count_over_time({job=\"oracle-alert\", severidad=\"critico\"}[5m]))",
+                "queryType": "instant",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "reduce",
+                "expression": "A",
+                "reducer": "last",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "for": "2m",
+          "annotations": {
+            "summary": "Error crítico {{ $labels.ora }} en el alert.log de {{ $labels.database }}.",
+            "description": "En todas: un ORA-00600, una corrupción o el archivado parado en un CDB compartido afecta también a los PDB de producción."
+          },
+          "labels": {
+            "origen": "oracle",
+            "severidad": "critico"
+          }
+        },
+        {
+          "uid": "oracle-exporter-lento",
+          "title": "Oracle: la lectura de métricas tarda más de 10 s",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "A",
+                "expr": "max by (cdb, libra_codigo_instalacion, database) (oracledb_exporter_last_database_scrape_duration_seconds * on (database) group_left (cdb, libra_codigo_instalacion) max by (database, cdb, libra_codigo_instalacion) (oracledb_up))",
+                "instant": true,
+                "range": false,
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "reduce",
+                "expression": "A",
+                "reducer": "last",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        10
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "for": "10m",
+          "annotations": {
+            "summary": "Las consultas de Pulse a {{ $labels.database }} van lentas: la BD puede estar saturada.",
+            "description": "En todas: mide las consultas de Pulse, no la BD de LIBRA; si van lentas, Pulse deja huecos."
+          },
+          "labels": {
+            "origen": "oracle",
+            "severidad": "aviso"
+          }
+        }
+      ]
+    }
+  ]
+}

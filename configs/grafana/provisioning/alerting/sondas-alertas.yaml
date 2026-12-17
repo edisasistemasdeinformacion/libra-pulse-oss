@@ -1,0 +1,265 @@
+# =============================================================================
+# Libra Pulse — Reglas de alerta de las sondas de disponibilidad (provisionadas)
+# =============================================================================
+# Sondas de LISA, gal_proxy, Forms, BI Publisher y portales (blackbox exporter
+# de Alloy; destinos en PULSE_SONDAS y /data/sondas/sondas.conf). Sin datos =
+# OK: una instalación sin sondas no tiene alertas. Etiquetas comunes:
+# origen=sonda, severidad (critico|aviso) y tipo (disponibilidad|latencia|
+# certificado), para enrutar las notificaciones.
+# - sonda-caida: probe_success a 0 durante 3 minutos (6 comprobaciones de 30 s).
+# - sonda-lenta: media de 5 minutos por encima de 2 s durante 10 minutos, solo
+#   mientras responde (si no responde ya avisa sonda-caida).
+# - sonda-certificado: menos de 15 días para que caduque el certificado TLS.
+# Los canales de notificación (correo, Teams...) se configuran en cada
+# instalación.
+# =============================================================================
+{
+  "apiVersion": 1,
+  "groups": [
+    {
+      "orgId": 1,
+      "name": "sondas",
+      "folder": "Sondas",
+      "interval": "1m",
+      "rules": [
+        {
+          "uid": "sonda-caida",
+          "title": "Sonda: el destino no responde",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "A",
+                "expr": "min by (sonda, tipo_sonda) (probe_success{sonda!=\"\"})",
+                "instant": true,
+                "range": false,
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "reduce",
+                "expression": "A",
+                "reducer": "last",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "lt",
+                      "params": [
+                        1
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "for": "3m",
+          "annotations": {
+            "summary": "{{ $labels.sonda }} ({{ $labels.tipo_sonda }}) lleva 3 minutos sin responder o sin dar el código esperado."
+          },
+          "labels": {
+            "origen": "sonda",
+            "severidad": "critico",
+            "tipo": "disponibilidad"
+          }
+        },
+        {
+          "uid": "sonda-lenta",
+          "title": "Sonda: latencia alta",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "A",
+                "expr": "max by (sonda, tipo_sonda) (avg_over_time(probe_duration_seconds{sonda!=\"\"}[5m]) and on (sonda, tipo_sonda) (min by (sonda, tipo_sonda) (min_over_time(probe_success{sonda!=\"\"}[5m])) == 1))",
+                "instant": true,
+                "range": false,
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "reduce",
+                "expression": "A",
+                "reducer": "last",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        2
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "for": "10m",
+          "annotations": {
+            "summary": "{{ $labels.sonda }} tarda de media {{ humanizeDuration $values.B.Value }} en responder (más de 2 s durante 10 minutos)."
+          },
+          "labels": {
+            "origen": "sonda",
+            "severidad": "aviso",
+            "tipo": "latencia"
+          }
+        },
+        {
+          "uid": "sonda-certificado",
+          "title": "Sonda: el certificado caduca pronto",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "A",
+                "expr": "min by (sonda) ((probe_ssl_earliest_cert_expiry{sonda!=\"\"} - time()) / 86400)",
+                "instant": true,
+                "range": false,
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "reduce",
+                "expression": "A",
+                "reducer": "last",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                }
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "lt",
+                      "params": [
+                        15
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "for": "10m",
+          "annotations": {
+            "summary": "El certificado TLS de {{ $labels.sonda }} caduca en {{ printf \"%.0f\" $values.B.Value }} días."
+          },
+          "labels": {
+            "origen": "sonda",
+            "severidad": "aviso",
+            "tipo": "certificado"
+          }
+        }
+      ]
+    }
+  ]
+}

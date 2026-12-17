@@ -1,0 +1,68 @@
+apiVersion: 1
+
+datasources:
+
+  # ── Prometheus — Métricas ────────────────────────────────────────────────────
+  - name: Prometheus
+    type: prometheus
+    uid: prometheus
+    access: proxy
+    url: http://127.0.0.1:9090
+    isDefault: true
+    jsonData:
+      timeInterval: 15s
+      exemplarTraceIdDestinations:
+        - name: traceID
+          datasourceUid: tempo
+
+  # ── Loki — Logs ──────────────────────────────────────────────────────────────
+  - name: Loki
+    type: loki
+    uid: loki
+    access: proxy
+    url: http://127.0.0.1:3101
+    isDefault: false
+    jsonData:
+      maxLines: 1000
+      derivedFields:
+        # Correlación automática log → traza (busca traceId en el log)
+        - name: TraceID
+          # Cubre traceid=..., trace_id: ... y el JSON de Galileo ("traceid":"...")
+          matcherRegex: '[Tt]race[_-]?[Ii][Dd]"?[=: ]+"?([a-fA-F0-9]{16,32})'
+          url: "${__value.raw}"
+          datasourceUid: tempo
+          urlDisplayLabel: Ver traza en Tempo
+
+  # ── Tempo — Trazas distribuidas ───────────────────────────────────────────────
+  - name: Tempo
+    type: tempo
+    uid: tempo
+    access: proxy
+    url: http://127.0.0.1:3200
+    isDefault: false
+    jsonData:
+      nodeGraph:
+        enabled: true
+      serviceMap:
+        datasourceUid: prometheus
+      lokiSearch:
+        datasourceUid: loki
+      # Salto traza -> logs: {service_name="<servicio del span>"} |= "<traceid>".
+      # El traceid de las líneas OTLP va dentro del JSON de la línea (no es label
+      # ni structured metadata), así que se busca como texto.
+      tracesToLogsV2:
+        datasourceUid: loki
+        spanStartTimeShift: -5m
+        spanEndTimeShift: 5m
+        filterByTraceID: true
+        filterBySpanID: false
+        tags:
+          - key: service.name
+            value: service_name
+      traceQuery:
+        timeShiftEnabled: true
+        spanStartTimeShift: -1h
+        spanEndTimeShift: 1h
+      spanBar:
+        type: Tag
+        tag: http.url

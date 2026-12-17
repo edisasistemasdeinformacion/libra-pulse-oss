@@ -1,0 +1,83 @@
+server:
+  # Solo por loopback: la API de consulta de Tempo no lleva autenticacion.
+  # Grafana la consulta por dentro; las trazas entran por el OTLP de Alloy.
+  http_listen_address: 127.0.0.1
+  http_listen_port: 3200
+  grpc_listen_address: 127.0.0.1
+  log_level: warn
+
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        grpc:
+          endpoint: 127.0.0.1:14317
+        http:
+          endpoint: 127.0.0.1:14318
+
+# Tempo 3.x: los ingesters ya no existen; en modo binario unico el live-store
+# recibe las trazas. Su WAL va bajo /data para que persista entre reinicios.
+live_store:
+  wal:
+    path: /data/tempo/live-store/traces
+  shutdown_marker_dir: /data/tempo/live-store/shutdown-marker
+
+# Tempo 3.x: el planificador de compactacion y retencion guarda su trabajo en
+# local_work_path, que por defecto es /var/tempo, donde telemetry no puede
+# escribir. Sin esto no reparte trabajos: ni compacta bloques ni aplica la
+# retencion.
+backend_scheduler:
+  local_work_path: /data/tempo/backend-scheduler
+  # Retencion de trazas: 14 dias, explicita para que no cambie con el valor
+  # por defecto de futuras versiones de Tempo.
+  provider:
+    compaction:
+      compaction:
+        block_retention: 336h
+
+backend_worker:
+  compaction:
+    block_retention: 336h
+
+storage:
+  trace:
+    backend: local
+    local:
+      path: /data/tempo/blocks
+    wal:
+      path: /data/tempo/wal
+    pool:
+      max_workers: 100
+      queue_depth: 10000
+
+metrics_generator:
+  registry:
+    external_labels:
+      source: tempo
+      stack: galileo
+  storage:
+    path: /data/tempo/generator
+    remote_write:
+      - url: http://127.0.0.1:9090/api/v1/write
+        send_exemplars: true
+  processor:
+    service_graphs:
+      dimensions:
+        - http.method
+        - http.url
+    span_metrics:
+      # db.system (postgresql, oracle...) separa en Prometheus las consultas a
+      # BD por tipo de base de datos (etiqueta db_system), que usa el panel de
+      # latencia de BD del Portal Galileo.
+      dimensions:
+        - http.method
+        - http.url
+        - service.name
+        - db.system
+
+overrides:
+  defaults:
+    metrics_generator:
+      processors:
+        - service-graphs
+        - span-metrics

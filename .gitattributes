@@ -1,0 +1,22 @@
+# Scripts SQL de EDISA: Windows-1252 y CRLF; git no debe tocar los finales de línea
+docs/oracle/scripts/*.sql -text
+
+# Banco e2e: los scripts y el Dockerfile deben quedar con LF (si no, bash/docker fallan)
+tests/e2e/*.sh text eol=lf
+tests/e2e/Dockerfile.e2e text eol=lf
+
+# Kit de los servidores WebLogic: va a Linux (bash y systemd), siempre LF
+configs/alloy/weblogic/* text eol=lf
+
+# Lo que acaba en Linux (imagen de Pulse y servidores): siempre LF, también en
+# los checkouts de Windows con core.autocrlf=true
+*.sh text eol=lf
+Dockerfile text eol=lf
+supervisord.conf text eol=lf
+configs/**/*.alloy text eol=lf
+configs/**/*.conf text eol=lf
+configs/**/*.env text eol=lf
+configs/**/*.py text eol=lf
+configs/**/*.toml text eol=lf
+configs/**/*.yaml text eol=lf
+configs/**/*.yml text eol=lf

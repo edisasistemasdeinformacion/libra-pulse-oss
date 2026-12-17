@@ -1,0 +1,349 @@
+# =============================================================================
+# Libra Pulse — Reglas de aviso de Galileo y LISA (provisionadas)
+# =============================================================================
+# Datos de los colectores galileo_llamadas, lisa_peticiones y lisa_log del
+# exporter de Oracle (configs/oracle/oracle-metrics.toml): cada serie es lo de
+# los últimos 5 min. Sin datos = OK (sin Oracle o sin los grants de Galileo y
+# LISA no avisan).
+# Etiquetas: origen (galileo | lisa), severidad (aviso) y tipo (errores |
+# lentitud).
+# Avisar dos veces: LISA ya notifica cada petición con error desde LIBRA
+# (pk_gal_lisa_base.notificacion_error -> pk_notificaciones_erp, según
+# NOTIFICA_ERROR de LISA_USERS y LISA_FUNCTION_MAPPING). Estas reglas no
+# repiten eso: avisan de ráfagas sostenidas (10 o más errores cada 5 min
+# durante 10 min) y de lentitud, que LISA no notifica. Ver
+# docs/oracle/metricas-oracle-pulse.md.
+# =============================================================================
+{
+  "apiVersion": 1,
+  "groups": [
+    {
+      "orgId": 1,
+      "name": "galileo-lisa",
+      "folder": "Galileo",
+      "interval": "1m",
+      "rules": [
+        {
+          "uid": "galileo-errores-dispositivo",
+          "title": "Galileo: llamadas salientes con error en un dispositivo",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "A",
+                "expr": "sum by (database, dispositivo) (oracledb_galileo_llamadas_llamadas{resultado=~\"5xx|sin_respuesta\"})",
+                "instant": true,
+                "range": false,
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "reduce",
+                "expression": "A",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "reducer": "last"
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        9
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "for": "10m",
+          "annotations": {
+            "summary": "El dispositivo socket {{ $labels.dispositivo }} de {{ $labels.database }} lleva 10 min con {{ $values.B }} llamadas 5xx o sin respuesta cada 5 min.",
+            "description": "Cuenta las llamadas HTTP salientes de PK_GALILEO con 5xx o sin respuesta en los últimos 5 min (GALILEO_LOG graba siempre los errores). Los 4xx no avisan: suelen ser de la petición (permisos, datos) y se ven en el dashboard Galileo · Llamadas y LISA."
+          },
+          "labels": {
+            "origen": "galileo",
+            "severidad": "aviso",
+            "tipo": "errores"
+          }
+        },
+        {
+          "uid": "lisa-funcion-errores",
+          "title": "LISA: función con errores",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "A",
+                "expr": "sum by (database, funcion) (oracledb_lisa_peticiones_peticiones{error=\"S\"})",
+                "instant": true,
+                "range": false,
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "reduce",
+                "expression": "A",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "reducer": "last"
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        9
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "for": "10m",
+          "annotations": {
+            "summary": "La función LISA {{ $labels.funcion }} de {{ $labels.database }} lleva 10 min con {{ $values.B }} peticiones con error cada 5 min.",
+            "description": "Avisa solo de ráfagas sostenidas: cada petición con error ya genera su propia notificación en LIBRA (pk_gal_lisa_base.notificacion_error) si la función o el usuario LISA la tienen activada."
+          },
+          "labels": {
+            "origen": "lisa",
+            "severidad": "aviso",
+            "tipo": "errores"
+          }
+        },
+        {
+          "uid": "lisa-funcion-lenta",
+          "title": "LISA: función lenta",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "A",
+                "expr": "sum by (database, funcion) (oracledb_lisa_peticiones_segundos) / (sum by (database, funcion) (oracledb_lisa_peticiones_peticiones) - sum by (database, funcion) (oracledb_lisa_peticiones_sin_respuesta) > 2)",
+                "instant": true,
+                "range": false,
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "reduce",
+                "expression": "A",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "reducer": "last"
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        30
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "for": "15m",
+          "annotations": {
+            "summary": "La función LISA {{ $labels.funcion }} de {{ $labels.database }} tarda de media {{ $values.B }} s por petición desde hace 15 min.",
+            "description": "Tiempo medio de respuesta de las peticiones respondidas en la ventana de 5 min, con más de 2 peticiones. El dashboard Galileo · Llamadas y LISA separa el tiempo en BD del de fuera."
+          },
+          "labels": {
+            "origen": "lisa",
+            "severidad": "aviso",
+            "tipo": "lentitud"
+          }
+        },
+        {
+          "uid": "lisa-errores-internos",
+          "title": "LISA: errores internos del servicio",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "refId": "A",
+                "expr": "sum by (database) (oracledb_lisa_log_errores)",
+                "instant": true,
+                "range": false,
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "type": "reduce",
+                "expression": "A",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "reducer": "last"
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        9
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "for": "10m",
+          "annotations": {
+            "summary": "El servicio LISA de {{ $labels.database }} lleva 10 min con {{ $values.B }} errores internos (LISA_LOG) cada 5 min.",
+            "description": "Registros de LISA_LOG en los últimos 5 min: errores del propio servicio LISA (autenticación, SOAP, configuración), no de las funciones."
+          },
+          "labels": {
+            "origen": "lisa",
+            "severidad": "aviso",
+            "tipo": "errores"
+          }
+        }
+      ]
+    }
+  ]
+}

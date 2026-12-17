@@ -1,0 +1,66 @@
+# Banco de pruebas e2e: capa sobre la imagen base construida del Dockerfile
+# del repo (libra-pulse:base-e2e) que sustituye entrypoint, supervisor y
+# configuraciones por las locales, igual que hace el Dockerfile principal.
+# Contexto de build: raíz del repo.
+FROM libra-pulse:base-e2e
+
+COPY configs/ /tmp/libra_pulse/configs/
+COPY supervisord.conf entrypoint.sh /tmp/libra_pulse/
+
+RUN cp /tmp/libra_pulse/configs/alloy/config.alloy /etc/alloy/config.alloy && \
+    cp /tmp/libra_pulse/configs/loki/loki-config.yaml /etc/loki/local-config.yaml && \
+    cp /tmp/libra_pulse/configs/prometheus/prometheus.yml /etc/prometheus/prometheus.yml && \
+    cp /tmp/libra_pulse/configs/tempo/tempo-config.yaml /etc/tempo.yaml && \
+    cp /tmp/libra_pulse/configs/nginx/loki-push.conf /etc/nginx/conf.d/loki-push.conf && \
+    cp /tmp/libra_pulse/configs/grafana/provisioning/datasources/datasources.yaml \
+       /etc/grafana/provisioning/datasources/datasources.yaml && \
+    cp -r /tmp/libra_pulse/configs/grafana/provisioning/dashboards/. /etc/grafana/provisioning/dashboards/ && \
+    mkdir -p /opt/pulse-grafana && \
+    cp /tmp/libra_pulse/configs/grafana/provisioning/dashboards/dashboards.yaml /opt/pulse-grafana/dashboards.yaml && \
+    cp -r /tmp/libra_pulse/configs/grafana/provisioning/dashboards-portal/. /etc/grafana/provisioning/dashboards-portal/ && \
+    cp -r /tmp/libra_pulse/configs/grafana/provisioning/dashboards-lrs/. /etc/grafana/provisioning/dashboards-lrs/ && \
+    cp -r /tmp/libra_pulse/configs/grafana/provisioning/dashboards-oracle/. /etc/grafana/provisioning/dashboards-oracle/ && \
+    mkdir -p /etc/grafana/provisioning/dashboards-weblogic && \
+    cp -r /tmp/libra_pulse/configs/grafana/provisioning/dashboards-weblogic/. /etc/grafana/provisioning/dashboards-weblogic/ && \
+    mkdir -p /etc/grafana/provisioning/dashboards-ayuda && \
+    cp -r /tmp/libra_pulse/configs/grafana/provisioning/dashboards-ayuda/. /etc/grafana/provisioning/dashboards-ayuda/ && \
+    mkdir -p /etc/grafana/provisioning/dashboards-inicio && \
+    cp -r /tmp/libra_pulse/configs/grafana/provisioning/dashboards-inicio/. /etc/grafana/provisioning/dashboards-inicio/ && \
+    mkdir -p /etc/grafana/provisioning/dashboards-sondas /opt/pulse-sondas && \
+    cp -r /tmp/libra_pulse/configs/grafana/provisioning/dashboards-sondas/. /etc/grafana/provisioning/dashboards-sondas/ && \
+    cp -r /tmp/libra_pulse/configs/grafana/provisioning/alerting/. /etc/grafana/provisioning/alerting/ && \
+    cp /tmp/libra_pulse/configs/sondas/generar_sondas.py /opt/pulse-sondas/ && \
+    sed -i 's/\r//' /opt/pulse-sondas/generar_sondas.py && \
+    chmod 755 /opt/pulse-sondas/generar_sondas.py && \
+    cp /tmp/libra_pulse/configs/oracle/oracle-metrics.toml \
+       /tmp/libra_pulse/configs/oracle/oracle-exporter-base.yaml \
+       /tmp/libra_pulse/configs/oracle/generar_config_oracle.py \
+       /tmp/libra_pulse/configs/oracle/informe_statspack.py \
+       /tmp/libra_pulse/configs/oracle/sql_texto.py \
+       /tmp/libra_pulse/configs/oracle/credenciales_sql.py \
+       /tmp/libra_pulse/configs/oracle/run-oracle-exporter.sh \
+       /tmp/libra_pulse/configs/oracle/rotate-oracle-alert.sh \
+       /tmp/libra_pulse/configs/oracle/config_bd.py \
+       /tmp/libra_pulse/configs/oracle/aplicar_config.py \
+       /tmp/libra_pulse/configs/oracle/probar_conexion.py \
+       /tmp/libra_pulse/configs/oracle/servicio_config.py \
+       /tmp/libra_pulse/configs/oracle/wizard-oracle.html \
+       /opt/oracle-exporter/ && \
+    sed -i 's/\r//' /opt/oracle-exporter/*.sh /opt/oracle-exporter/*.yaml /opt/oracle-exporter/*.toml /opt/oracle-exporter/*.py /opt/oracle-exporter/*.html && \
+    chmod 755 /opt/oracle-exporter/*.sh && \
+    mkdir -p /opt/pulse-oauth && \
+    rm -rf /opt/pulse-oauth/pulse_oauth && \
+    cp -r /tmp/libra_pulse/configs/mcp-oauth/pulse_oauth /opt/pulse-oauth/ && \
+    rm -rf /opt/pulse-oauth/pulse_oauth/__pycache__ && \
+    sed -i 's/\r//' /opt/pulse-oauth/pulse_oauth/*.py /opt/pulse-oauth/pulse_oauth/*.html && \
+    chmod -R a+rX /opt/pulse-oauth && \
+    cp /tmp/libra_pulse/configs/supervisor/con-secretos.sh /usr/local/bin/pulse-con-secretos && \
+    sed -i 's/\r//' /usr/local/bin/pulse-con-secretos && \
+    chmod 755 /usr/local/bin/pulse-con-secretos && \
+    cp /tmp/libra_pulse/supervisord.conf /etc/supervisor/conf.d/libra-pulse.conf && \
+    cp /tmp/libra_pulse/entrypoint.sh /entrypoint.sh && \
+    sed -i 's/\r//' /entrypoint.sh && \
+    chmod +x /entrypoint.sh && \
+    rm -rf /tmp/libra_pulse
+
+ENTRYPOINT ["/entrypoint.sh"]

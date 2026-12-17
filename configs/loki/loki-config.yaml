@@ -1,0 +1,93 @@
+auth_enabled: false
+
+server:
+  # Solo por loopback. Hacia fuera, el puerto 3100 del contenedor es de nginx
+  # y solo admite POST /loki/api/v1/push (configs/nginx/loki-push.conf): la API
+  # de consulta no se publica. Grafana, Alloy y el resto del contenedor
+  # consultan Loki aquí, en 127.0.0.1:3101.
+  http_listen_address: 127.0.0.1
+  http_listen_port: 3101
+  grpc_listen_address: 127.0.0.1
+  grpc_listen_port: 9096
+  log_level: warn
+
+common:
+  instance_addr: 127.0.0.1
+  path_prefix: /data/loki
+  storage:
+    filesystem:
+      chunks_directory: /data/loki/chunks
+      rules_directory: /data/loki/rules
+  replication_factor: 1
+  ring:
+    kvstore:
+      store: inmemory
+
+query_range:
+  results_cache:
+    cache:
+      embedded_cache:
+        enabled: true
+        max_size_mb: 100
+
+schema_config:
+  configs:
+    - from: 2020-10-24
+      store: tsdb
+      object_store: filesystem
+      schema: v13
+      index:
+        prefix: index_
+        period: 24h
+
+limits_config:
+  reject_old_samples: true
+  reject_old_samples_max_age: 168h
+  ingestion_rate_mb: 16
+  ingestion_burst_size_mb: 32
+  max_query_lookback: 720h
+  retention_period: 720h
+  # Sin API de borrado (/loki/api/v1/delete responde 403). Con la retención del
+  # compactor activa, Loki la abre por defecto (filter-and-delete), sin
+  # autenticación: cualquier proceso del contenedor, o un webhook de un Editor
+  # de Grafana a 127.0.0.1:3101, podría borrar todos los logs. Pulse no la usa:
+  # la retención (retention_period) borra por su cuenta y la purga completa es
+  # borrar loki/ del volumen con el contenedor parado (README).
+  deletion_mode: disabled
+
+  # Patrones (pattern_ingester, abajo): en las líneas JSON solo se agrupa por
+  # los campos de texto de esta lista. Los logs OTLP de Galileo llevan el
+  # mensaje en "body", que no está entre los de serie (log, message, msg...).
+  pattern_ingester_tokenizable_json_fields_append: body
+
+  # Ingesta OTLP nativa (POST /otlp/v1/logs) — la usan los logs de libra7.
+  # Estos atributos de resource pasan a etiqueta de índice; todo lo demás
+  # (resto de resource attributes y TODOS los atributos de registro) queda
+  # como structured metadata: consultable con `| clave="valor"` y sin coste
+  # de cardinalidad. service.name y deployment.environment.name ya son
+  # índice por defecto; se listan para que el contrato quede escrito aquí.
+  otlp_config:
+    resource_attributes:
+      attributes_config:
+        - action: index_label
+          attributes:
+            - service.name
+            - deployment.environment.name
+            - libra.codigo_instalacion
+
+# Agrupación automática de mensajes en patrones: la usan Logs Drilldown
+# (pestaña Patterns) y la API /loki/api/v1/patterns (MCP query_loki_patterns).
+# Los patrones viven solo en memoria (retain_for) y no se escriben a disco.
+# Consumo medido con carga sintética en un contenedor de 4 GB: ver
+# docs/galileo/logs-loki.md.
+pattern_ingester:
+  enabled: true
+
+compactor:
+  working_directory: /data/loki/compactor
+  retention_enabled: true
+  retention_delete_delay: 2h
+  delete_request_store: filesystem
+
+ruler:
+  alertmanager_url: http://localhost:9093

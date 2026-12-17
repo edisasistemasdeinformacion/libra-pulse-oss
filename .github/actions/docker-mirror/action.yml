@@ -1,0 +1,46 @@
+name: Mirror de Docker Hub
+description: >
+  Configura el daemon de Docker del runner con mirror.gcr.io como registry-mirror.
+  Fusiona con jq el daemon.json que ya traiga el runner, reinicia Docker y
+  comprueba con docker info que el mirror está activo. Docker prueba primero el
+  mirror y, si no tiene la imagen, cae solo a Docker Hub: si Docker Hub responde,
+  no cambia nada. Solo afecta a las imágenes de docker.io.
+inputs:
+  mirror:
+    description: URL del registry-mirror
+    required: false
+    default: https://mirror.gcr.io
+runs:
+  using: composite
+  steps:
+    - name: Configurar registry-mirrors en el daemon de Docker
+      shell: bash
+      env:
+        MIRROR: ${{ inputs.mirror }}
+      run: |
+        set -euo pipefail
+        conf=/etc/docker/daemon.json
+        tmp="$(mktemp)"
+        # Se conserva lo que ya traiga el runner; el mirror se añade sin duplicarlo.
+        { sudo cat "$conf" 2>/dev/null || true; } \
+          | jq -s --arg m "$MIRROR" '
+              (.[0] // {}) as $c
+              | ($c["registry-mirrors"] // []) as $a
+              | if ($a | index($m)) then $c else $c + {"registry-mirrors": ($a + [$m])} end' \
+          > "$tmp"
+        echo "daemon.json resultante:"
+        cat "$tmp"
+        sudo install -m 0644 "$tmp" "$conf"
+        rm -f "$tmp"
+        sudo systemctl restart docker
+        for _ in $(seq 1 30); do
+          docker info > /dev/null 2>&1 && break
+          sleep 1
+        done
+        mirrors="$(docker info --format '{{json .RegistryConfig.Mirrors}}')"
+        echo "Mirrors activos: $mirrors"
+        host="${MIRROR#https://}"
+        if ! grep -qF "${host%/}" <<< "$mirrors"; then
+          echo "::error::El mirror $MIRROR no aparece en docker info"
+          exit 1
+        fi

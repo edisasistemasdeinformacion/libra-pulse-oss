@@ -1,0 +1,32 @@
+# =============================================================================
+# Libra Pulse — Parte fija de la configuración del exporter de Oracle
+# =============================================================================
+# generar_config_oracle.py (desde el entrypoint) concatena oracle-databases.yaml
+# (del cliente, sin las claves de Pulse y con labels) + este fichero y genera
+# /run/oracle-exporter/config.yaml; metrics.default se reescribe para apuntar al
+# catálogo repartido por CDB (/run/oracle-exporter/oracle-metrics.toml).
+# No editar en las instalaciones: aquí se fijan las métricas, el intervalo, el
+# alert.log y el puerto interno.
+# =============================================================================
+metrics:
+  clientInfo:
+    label: oracledb_exporter
+    enabled: true
+  # Lectura por intervalo: /metrics sirve la última lectura completa
+  scrapeInterval: 15s
+  # Reintento tras usuario bloqueado o login fallido
+  connectionBackoff: 5m
+  # Catálogo propio de Pulse; sustituye a las métricas de serie
+  default: /opt/oracle-exporter/oracle-metrics.toml
+
+log:
+  level: warn
+  format: logfmt
+  # Un fichero por base de datos: alert-<nombre>.log (JSON por línea)
+  destination: /data/oracle-exporter/alert/alert.log
+  perDatabaseFiles: true
+  interval: 15s
+
+web:
+  # Solo accesible desde dentro del contenedor (lo lee Alloy)
+  listenAddresses: ['127.0.0.1:9161']

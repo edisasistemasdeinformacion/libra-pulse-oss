@@ -1,0 +1,1519 @@
+# =============================================================================
+# Libra Pulse — Métricas de Oracle para el exporter oficial (oracledb_exporter)
+# =============================================================================
+# Sustituye por completo a las métricas de serie del exporter (metrics.default).
+# Criterios (ver docs/oracle/metricas-oracle-pulse.md):
+#   - Solo vistas que NO requieren Diagnostics Pack (nada de ASH/AWR).
+#   - Texto de SQL: aquí solo el resumido del label "texto" (150 caracteres,
+#     valores cambiados por ?). El texto completo lo guarda el recolector
+#     sql-texto en Loki, con las credenciales tapadas (ver la documentación).
+#   - Vistas v$ (no gv$) y consultas medidas; las caras con intervalo propio.
+#   - Válidas en PDB, CDB y no-CDB (19c+). Dentro de un PDB, v$sysstat,
+#     v$system_wait_class y v$sqlstats devuelven los datos del propio PDB.
+#   - Sin los esquemas mantenidos por Oracle (ALL_USERS.ORACLE_MAINTAINED = 'Y':
+#     SYS, SYSTEM, DBSNMP, AUDSYS, XDB...) en lo que es de un usuario: sesiones,
+#     SQL, objetos inválidos, jobs y segmentos. Con
+#     NOT EXISTS (SELECT 1 FROM all_users u WHERE u.username = <col>
+#                  AND u.oracle_maintained = 'Y')
+#     (NOT IN fallaría con username NULL), salvo segmento_estadistica, que por
+#     coste usa NOT IN sobre una subconsulta escalar (ver su comentario).
+#     ALL_USERS no necesita permisos.
+#     Lo que es de la instancia (límites, esperas, sysstat, memoria, SO,
+#     tablespaces, latch, library cache, E/S, undo) no se filtra. En los
+#     bloqueos solo se quitan las sesiones bloqueadas de Oracle: un bloqueador
+#     de SYS sigue viéndose.
+#   - Usuario y programa LIBRA salen de CLIENT_INFO como en
+#     pkpantallas_aux.get_propiedad_sesion, con los formatos de pkpantallas:
+#       USUARIO|PROGRAMA|ID_PORT   pantallas (sin ID_PORT en procesos)
+#       LIBRA <versión>[ (S)]|USUARIO|ID_PORT   menú MDI -> programa MENU LIBRA
+#       R:USUARIO|PROGRAMA         reports
+#       <alerta>-<id_cola>         alertas (MODULE JOB_ALERTAS, JOB_ALERTAS_GR_<n>
+#                                  o JOB ALERTAS: <n>) -> programa ALERTA <alerta>
+#     La expresión se repite igual en cada consulta (el exporter no admite
+#     funciones propias): primero se normaliza a USUARIO|PROGRAMA y luego se
+#     parte por el primer '|'.
+# Cada columna que no es label se publica como oracledb_<context>_<columna>.
+# El exporter añade el label "database" con el nombre de la conexión.
+# =============================================================================
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Cada 15 s (intervalo general del exporter)
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Instancia: tiempo en marcha e información de versión
+# grupo: instancia
+[[metric]]
+context = "instancia"
+labels = [ "instancia", "version" ]
+metricsdesc = { uptime_segundos = "Segundos desde el arranque de la instancia.", info = "Siempre 1; lleva instancia y versión como labels." }
+request = '''
+SELECT i.instance_name instancia,
+       i.version version,
+       ROUND((SYSDATE - i.startup_time) * 86400) uptime_segundos,
+       1 info
+  FROM v$instance i
+'''
+
+# Estadísticas acumuladas del sistema (contadores)
+[[metric]]
+context = "sysstat"
+labels = [ "estadistica" ]
+metricsdesc = { valor = "Valor acumulado de V$SYSSTAT desde el arranque (tiempos en centésimas de segundo)." }
+metricstype = { valor = "counter" }
+request = '''
+SELECT DECODE(s.name,
+              'user commits', 'commits',
+              'user rollbacks', 'rollbacks',
+              'execute count', 'ejecuciones',
+              'parse count (total)', 'parse_total',
+              'parse count (hard)', 'parse_hard',
+              'session logical reads', 'lecturas_logicas',
+              'physical reads', 'lecturas_fisicas',
+              'physical writes', 'escrituras_fisicas',
+              'redo size', 'redo_bytes',
+              'user calls', 'llamadas_usuario',
+              'DB time', 'db_time_cs',
+              'CPU used by this session', 'cpu_cs',
+              'logons cumulative', 'logons',
+              'consistent gets', 'consistent_gets',
+              'db block gets', 'db_block_gets',
+              'physical reads cache', 'lecturas_fisicas_cache',
+              'parse time cpu', 'parse_cpu_cs',
+              'parse time elapsed', 'parse_total_cs',
+              'sorts (memory)', 'ordenaciones_memoria',
+              'sorts (disk)', 'ordenaciones_disco') estadistica,
+       s.value valor
+  FROM v$sysstat s
+ WHERE s.name IN ('user commits', 'user rollbacks', 'execute count',
+                  'parse count (total)', 'parse count (hard)',
+                  'session logical reads', 'physical reads', 'physical writes',
+                  'redo size', 'user calls', 'DB time',
+                  'CPU used by this session', 'logons cumulative',
+                  'consistent gets', 'db block gets', 'physical reads cache',
+                  'parse time cpu', 'parse time elapsed', 'sorts (memory)',
+                  'sorts (disk)')
+'''
+
+# Esperas acumuladas por clase (sin la clase Idle)
+[[metric]]
+context = "esperas"
+labels = [ "clase" ]
+metricsdesc = { total = "Número acumulado de esperas de la clase.", tiempo_cs = "Tiempo acumulado esperado en la clase, en centésimas de segundo." }
+metricstype = { total = "counter", tiempo_cs = "counter" }
+request = '''
+SELECT w.wait_class clase,
+       w.total_waits total,
+       w.time_waited tiempo_cs
+  FROM v$system_wait_class w
+ WHERE w.wait_class <> 'Idle'
+'''
+
+# Sesiones activas por clase de espera (CPU incluida). Devuelve siempre todas
+# las clases, con 0 si no hay sesiones, para que las gráficas no tengan huecos.
+[[metric]]
+context = "sesiones_activas"
+labels = [ "clase" ]
+metricsdesc = { sesiones = "Sesiones de usuario activas ahora, por clase de espera (CPU = en CPU)." }
+request = '''
+SELECT c.clase,
+       NVL(a.n, 0) sesiones
+  FROM (SELECT DISTINCT e.wait_class clase
+          FROM v$event_name e
+         WHERE e.wait_class <> 'Idle'
+        UNION
+        SELECT 'CPU' FROM dual) c,
+       (SELECT CASE WHEN s.state = 'WAITING' THEN s.wait_class ELSE 'CPU' END clase,
+               COUNT(*) n
+          FROM v$session s
+         WHERE s.status = 'ACTIVE'
+           AND s.type = 'USER'
+           AND NOT (s.state = 'WAITING' AND s.wait_class = 'Idle')
+           AND NVL(s.client_info, '-') <> 'oracledb_exporter'
+           AND NVL(s.module, '-') NOT LIKE 'oracledb_exporter@%'
+           AND NOT EXISTS (SELECT 1 FROM all_users u WHERE u.username = s.username AND u.oracle_maintained = 'Y')
+         GROUP BY CASE WHEN s.state = 'WAITING' THEN s.wait_class ELSE 'CPU' END) a
+ WHERE c.clase = a.clase(+)
+'''
+
+# "ASH ligero": foto de las sesiones activas agrupadas (top 50 combinaciones).
+# Muestreo propio de V$SESSION cada 15 s: no requiere Diagnostics Pack (nada de
+# V$ACTIVE_SESSION_HISTORY ni DBA_HIST_*). Cada muestra vale 15 s de tiempo de
+# BD: sum_over_time(...) * 15 son los segundos de BD de cada combinación.
+# Sin los esquemas mantenidos por Oracle (SYS, DBSNMP...).
+# paquete / paquete_actual: nombre del objeto PL/SQL de entrada de la sesión
+# (PLSQL_ENTRY_OBJECT_ID, el que llamó el cliente) y del que se ejecuta ahora
+# (PLSQL_OBJECT_ID), por DBA_OBJECTS y object_id (índice; se busca después de
+# agrupar). Solo el paquete: el procedimiento exige DBA_PROCEDURES, que con un
+# valor correlado se recorre entera (32.700 lecturas lógicas y 0,5 s por
+# package en cada lectura). "-" = sin PL/SQL.
+# programa: el de CLIENT_INFO; si la sesión no es de un programa LIBRA, quién es
+# (alias nombre): el módulo si lo hay y, si no, el programa del cliente (cuando
+# el cliente no pone módulo, Oracle pone el programa: es el mismo valor), sin
+# ruta, @máquina ni "(TNS V1-V3)", y el usuario de BD ("sqlplus · LIBRA",
+# "claude-opus-5-5 · LIBRA_LATEST_RO"). Los jobs del scheduler (módulo
+# DBMS_SCHEDULER) salen con su nombre, que Oracle pone en ACTION ("PK_BACKUPS ·
+# LIBRA"): sin permisos nuevos. Sin usuario es una conexión que aún está
+# iniciando sesión ("JDBC Thin Client · iniciando sesión").
+# sesion_bd y bloqueo usan el mismo criterio. Fuera también las sesiones del
+# propio exporter mientras inician sesión (aún sin CLIENT_INFO).
+# maquina y usuario_so: los de V$SESSION, como en sesion_bd (quién y desde dónde).
+#
+# origen: de dónde viene la carga. Se evalúa en este orden y gana el primero:
+#   LIBRA        usuario LIBRA identificado en CLIENT_INFO (la convención
+#                USUARIO|PROGRAMA de pkpantallas), o programa del cliente
+#                frmweb (Forms) o rwserver (Reports).
+#   IA           module o program contienen, sin distinguir mayúsculas:
+#                claude, gpt, openai, anthropic, copilot, gemini, llm o mcp.
+#   Herramienta  module o program contienen: pl/sql developer, plsqldev,
+#                sql developer, sqldeveloper, toad, dbeaver, sqlplus o sql*plus.
+#   Job          module DBMS_SCHEDULER, o program con (Jnnn) (esclavo de jobs)
+#                o (Qnnn) (esclavo de colas).
+#   Servicio     todo lo demás: JDBC Thin Client, LISA, Galileo, python, java...
+# Para añadir una herramienta o un cliente de IA, añade su nombre a la lista de
+# su REGEXP_LIKE (separado por |, en minúsculas; los caracteres especiales de
+# expresión regular, entre corchetes, como sql[*]plus) y documéntalo en
+# wiki/10-oracle-que-penaliza.md. Sale de V$SESSION: sin permisos nuevos.
+[[metric]]
+context = "sesiones_detalle"
+labels = [ "usuario", "usuario_libra", "programa", "paquete", "paquete_actual", "clase", "evento", "sql_id", "modulo", "origen", "maquina", "usuario_so" ]
+metricsdesc = { sesiones = "Sesiones de usuario activas ahora por usuario de BD, usuario y programa LIBRA (de CLIENT_INFO), paquete PL/SQL de entrada y actual, clase, evento, sql_id, módulo, origen (LIBRA, IA, Herramienta, Job o Servicio), máquina y usuario del sistema operativo." }
+ignorezeroresult = true
+request = '''
+SELECT y.usuario, y.usuario_libra, y.programa,
+       NVL((SELECT o.object_name FROM dba_objects o WHERE o.object_id = y.objeto), '-') paquete,
+       NVL((SELECT o.object_name FROM dba_objects o WHERE o.object_id = y.objeto_actual), '-') paquete_actual,
+       y.clase, y.evento, y.sql_id, y.modulo, y.origen, y.maquina, y.usuario_so, y.sesiones
+  FROM (SELECT w.usuario, w.usuario_libra, w.programa,
+               w.objeto, w.objeto_actual,
+               w.clase, w.evento, w.sql_id, w.modulo, w.origen, w.maquina, w.usuario_so,
+               COUNT(*) sesiones
+          FROM (SELECT x.usuario,
+                       NVL(REGEXP_SUBSTR(x.ci, '^[^|]*'), '-') usuario_libra,
+                       NVL(REGEXP_SUBSTR(x.ci, '^[^|]*[|]([^|]*)', 1, 1, NULL, 1), x.nombre) programa,
+                       x.objeto, x.objeto_actual,
+                       x.clase, x.evento, x.sql_id, x.modulo, x.maquina, x.usuario_so,
+                       CASE WHEN REGEXP_SUBSTR(x.ci, '^[^|]*') IS NOT NULL OR REGEXP_LIKE(x.programa_so, '(^|[/\])(frmweb|rwserver)', 'i') THEN 'LIBRA'
+                            WHEN REGEXP_LIKE(x.cliente, 'claude|gpt|openai|anthropic|copilot|gemini|llm|mcp', 'i') THEN 'IA'
+                            WHEN REGEXP_LIKE(x.cliente, 'pl/sql developer|plsqldev|sql developer|sqldeveloper|toad|dbeaver|sqlplus|sql[*]plus', 'i') THEN 'Herramienta'
+                            WHEN x.modulo_bd = 'DBMS_SCHEDULER' OR REGEXP_LIKE(x.programa_so, '[(](J[0-9]{3}|Q[0-9A-Z]{3})[)]') THEN 'Job'
+                            ELSE 'Servicio'
+                       END origen
+                  FROM (SELECT NVL(s.username, '-') usuario,
+                               s.plsql_entry_object_id objeto,
+                               s.plsql_object_id objeto_actual,
+                               CASE WHEN s.state = 'WAITING' THEN s.wait_class ELSE 'CPU' END clase,
+                               CASE WHEN s.state = 'WAITING' THEN s.event ELSE 'En CPU' END evento,
+                               NVL(s.sql_id, '-') sql_id,
+                               NVL(SUBSTR(s.module, 1, 48), '-') modulo,
+                               NVL(SUBSTR(s.machine, 1, 64), '-') maquina,
+                               NVL(SUBSTR(s.osuser, 1, 30), '-') usuario_so,
+                               s.module modulo_bd,
+                               s.program programa_so,
+                               s.module || ' ' || s.program cliente,
+                               NVL(SUBSTR(REGEXP_REPLACE(REGEXP_REPLACE(CASE WHEN s.module = 'DBMS_SCHEDULER' AND s.action IS NOT NULL THEN s.action ELSE NVL(s.module, s.program) END, '^([/]|[A-Za-z]:[\])(.*[/\])?'), '(@| [(]).*$'), 1, 48), '-') || ' · ' || NVL(s.username, 'iniciando sesión') nombre,
+                               CASE WHEN REGEXP_LIKE(s.client_info, '^[0-9]+-[0-9]+$') AND REGEXP_LIKE(s.module, '^JOB[_ ]ALERTAS') THEN '|ALERTA ' || REGEXP_SUBSTR(s.client_info, '^[0-9]+') WHEN REGEXP_LIKE(s.client_info, '^LIBRA [^|]*[|]') THEN REGEXP_SUBSTR(s.client_info, '^[^|]*[|]([^|]*)', 1, 1, NULL, 1) || '|MENU LIBRA' WHEN s.client_info LIKE 'R:%' THEN SUBSTR(s.client_info, 3) WHEN INSTR(s.client_info, '|') > 0 THEN s.client_info ELSE '|' END ci
+                          FROM v$session s
+                         WHERE s.status = 'ACTIVE'
+                           AND s.type = 'USER'
+                           AND NOT (s.state = 'WAITING' AND s.wait_class = 'Idle')
+                           AND NVL(s.client_info, '-') <> 'oracledb_exporter'
+                           AND NVL(s.module, '-') NOT LIKE 'oracledb_exporter@%'
+                           AND NOT EXISTS (SELECT 1 FROM all_users u WHERE u.username = s.username AND u.oracle_maintained = 'Y')) x) w
+         GROUP BY w.usuario, w.usuario_libra, w.programa,
+                  w.objeto, w.objeto_actual,
+                  w.clase, w.evento, w.sql_id, w.modulo, w.origen, w.maquina, w.usuario_so
+         ORDER BY COUNT(*) DESC) y
+ WHERE ROWNUM <= 50
+'''
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Quién lanzó las alertas (lanzado_alerta). Bloque propio: necesita las tablas
+# del motor de alertas (ALRT_ALERTAS, ALRT_ALERTAS_COLA y ALRT_ALERTAS_LOG); si
+# falta alguna, solo falla este colector y sesiones_detalle sigue igual.
+# Las sesiones de alerta llevan CLIENT_INFO "<alerta>-<id_cola_alerta>" y módulo
+# JOB_ALERTAS, JOB_ALERTAS_GR_n o "JOB ALERTAS: n" (las de sesiones_detalle con
+# programa "ALERTA n"). Por la PK ID_COLA_ALERTA se busca quién la encoló en
+# ALRT_ALERTAS_COLA o, si ya ha terminado, en ALRT_ALERTAS_LOG (usuario LIBRA y
+# programa), y el nombre de la alerta en ALRT_ALERTAS (60 caracteres). Las
+# planificadas no tienen usuario: "Planificada (sin usuario)".
+# programa ("ALERTA n") y usuario son los de sesiones_detalle: el dashboard
+# cruza por ellos. Cada muestra vale 15 s de BD, como en sesiones_detalle.
+# ─────────────────────────────────────────────────────────────────────────────
+[[metric]]
+context = "lanzado_alerta"
+labels = [ "programa", "usuario", "proceso", "lanzado_por", "lanzado_desde" ]
+metricsdesc = { sesiones = "Sesiones de alerta activas ahora, con el nombre de la alerta y el usuario LIBRA y el programa que la lanzaron." }
+ignorezeroresult = true
+request = '''
+SELECT y.programa, y.usuario, y.proceso, y.lanzado_por, y.lanzado_desde, COUNT(*) sesiones
+  FROM (SELECT 'ALERTA ' || x.numero programa,
+               x.usuario,
+               'ALERTA ' || x.numero || ' · ' || NVL(SUBSTR(a.descripcion, 1, 60), 'sin nombre') proceso,
+               CASE WHEN c.id_cola_alerta IS NULL AND l.id_cola_alerta IS NULL THEN 'Desconocido (ya no está en la cola)'
+                    ELSE NVL(SUBSTR(NVL(c.usuario_libra, l.usuario_libra), 1, 30), 'Planificada (sin usuario)') END lanzado_por,
+               NVL(SUBSTR(NVL(c.programa, l.programa), 1, 48), '-') lanzado_desde
+          FROM (SELECT NVL(s.username, '-') usuario,
+                       TO_NUMBER(REGEXP_SUBSTR(s.client_info, '^[0-9]+')) numero,
+                       TO_NUMBER(REGEXP_SUBSTR(s.client_info, '[0-9]+$')) id_cola
+                  FROM v$session s
+ WHERE s.status = 'ACTIVE'
+                   AND s.type = 'USER'
+                   AND NOT (s.state = 'WAITING' AND s.wait_class = 'Idle')
+                   AND NVL(s.client_info, '-') <> 'oracledb_exporter'
+                   AND NVL(s.module, '-') NOT LIKE 'oracledb_exporter@%'
+                   AND NOT EXISTS (SELECT 1 FROM all_users u WHERE u.username = s.username AND u.oracle_maintained = 'Y')
+                   AND REGEXP_LIKE(s.client_info, '^[0-9]+-[0-9]+$')
+                   AND REGEXP_LIKE(s.module, '^JOB[_ ]ALERTAS')) x,
+               alrt_alertas_cola c,
+               alrt_alertas_log l,
+               alrt_alertas a
+         WHERE c.id_cola_alerta(+) = x.id_cola
+           AND l.id_cola_alerta(+) = x.id_cola
+           AND a.numero_alerta(+) = x.numero) y
+ GROUP BY y.programa, y.usuario, y.proceso, y.lanzado_por, y.lanzado_desde
+'''
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Quién lanzó las peticiones web y de API del pool (lanzado_web). Bloque propio:
+# necesita ESTADO_SESION_ERP y ESTADO_SESION_PROGRAMA_ERP del esquema de LIBRA;
+# si faltan, solo falla este colector.
+# En el pool, CLIENT_INFO puede ser el de una petición anterior (pkpantallas
+# solo lo escribe si está vacío). Lo fiable es CLIENT_IDENTIFIER, que
+# PK_ERP_SESION pone como "<id_port_login>.<programa_id>": por ID_PORT_LOGIN,
+# ESTADO_SESION_ERP da el usuario LIBRA, y por SESION_ID y PROGRAMA_ID con
+# ITEM_CLAVE = 'PROGRAMA$', ESTADO_SESION_PROGRAMA_ERP da el programa. Cuando
+# hay CLIENT_IDENTIFIER, manda sobre CLIENT_INFO.
+# ID_PORT_LOGIN no tiene índice, pero ESTADO_SESION_ERP es pequeña (una fila
+# por sesión web abierta) y solo se busca para las sesiones activas del pool.
+# programa y usuario se calculan como en sesiones_detalle: el dashboard cruza
+# por ellos.
+# ─────────────────────────────────────────────────────────────────────────────
+[[metric]]
+context = "lanzado_web"
+labels = [ "programa", "usuario", "lanzado_por", "lanzado_desde" ]
+metricsdesc = { sesiones = "Sesiones del pool web y de API activas ahora, con el usuario LIBRA y el programa de la petición (de CLIENT_IDENTIFIER)." }
+ignorezeroresult = true
+request = '''
+SELECT y.programa, y.usuario, y.lanzado_por, y.lanzado_desde, COUNT(*) sesiones
+  FROM (SELECT NVL(REGEXP_SUBSTR(x.ci, '^[^|]*[|]([^|]*)', 1, 1, NULL, 1), x.nombre) programa,
+               x.usuario,
+               NVL((SELECT SUBSTR(e.usuario, 1, 30) FROM estado_sesion_erp e WHERE e.id_port_login = x.id_login AND ROWNUM = 1), 'Sesión web ya cerrada') lanzado_por,
+               NVL((SELECT SUBSTR(p.item_valor, 1, 48)
+                      FROM estado_sesion_erp e, estado_sesion_programa_erp p
+                     WHERE e.id_port_login = x.id_login
+                       AND p.sesion_id = e.sesion_id
+                       AND p.programa_id = x.id_programa
+                       AND p.item_clave = 'PROGRAMA$'
+                       AND ROWNUM = 1), '-') lanzado_desde
+          FROM (SELECT NVL(s.username, '-') usuario,
+                       TO_NUMBER(REGEXP_SUBSTR(s.client_identifier, '^[0-9]+')) id_login,
+                       REGEXP_SUBSTR(s.client_identifier, '^[0-9]+[.](.+)$', 1, 1, NULL, 1) id_programa,
+                       NVL(SUBSTR(REGEXP_REPLACE(REGEXP_REPLACE(CASE WHEN s.module = 'DBMS_SCHEDULER' AND s.action IS NOT NULL THEN s.action ELSE NVL(s.module, s.program) END, '^([/]|[A-Za-z]:[\])(.*[/\])?'), '(@| [(]).*$'), 1, 48), '-') || ' · ' || NVL(s.username, 'iniciando sesión') nombre,
+                       CASE WHEN REGEXP_LIKE(s.client_info, '^[0-9]+-[0-9]+$') AND REGEXP_LIKE(s.module, '^JOB[_ ]ALERTAS') THEN '|ALERTA ' || REGEXP_SUBSTR(s.client_info, '^[0-9]+') WHEN REGEXP_LIKE(s.client_info, '^LIBRA [^|]*[|]') THEN REGEXP_SUBSTR(s.client_info, '^[^|]*[|]([^|]*)', 1, 1, NULL, 1) || '|MENU LIBRA' WHEN s.client_info LIKE 'R:%' THEN SUBSTR(s.client_info, 3) WHEN INSTR(s.client_info, '|') > 0 THEN s.client_info ELSE '|' END ci
+                  FROM v$session s
+ WHERE s.status = 'ACTIVE'
+                   AND s.type = 'USER'
+                   AND NOT (s.state = 'WAITING' AND s.wait_class = 'Idle')
+                   AND NVL(s.client_info, '-') <> 'oracledb_exporter'
+                   AND NVL(s.module, '-') NOT LIKE 'oracledb_exporter@%'
+                   AND NOT EXISTS (SELECT 1 FROM all_users u WHERE u.username = s.username AND u.oracle_maintained = 'Y')
+                   AND REGEXP_LIKE(s.client_identifier, '^[0-9]{1,15}([.].+)?$')) x) y
+ GROUP BY y.programa, y.usuario, y.lanzado_por, y.lanzado_desde
+'''
+
+# Sesiones por estado y tipo (sin las de usuarios de Oracle; las de fondo,
+# sin usuario, siguen contando)
+[[metric]]
+context = "sesiones"
+labels = [ "estado", "tipo" ]
+metricsdesc = { total = "Número de sesiones por estado y tipo." }
+request = '''
+SELECT s.status estado,
+       s.type tipo,
+       COUNT(*) total
+  FROM v$session s
+ WHERE NOT EXISTS (SELECT 1 FROM all_users u WHERE u.username = s.username AND u.oracle_maintained = 'Y')
+ GROUP BY s.status, s.type
+'''
+
+# Resumen de bloqueos (siempre una fila). Sin las sesiones bloqueadas de
+# usuarios de Oracle ni las internas, sin usuario; tampoco las que esperan a un
+# proceso de fondo (log file sync a LGWR: no es un bloqueo, es la espera del
+# commit, y sigue en la carga como clase Commit). El bloqueador, por lo demás,
+# puede ser de cualquiera. En RAC solo se sabe si el bloqueador es de fondo
+# cuando es de esta instancia (V$SESSION): ver bloqueo.
+[[metric]]
+context = "bloqueos"
+metricsdesc = { sesiones_bloqueadas = "Sesiones esperando por un bloqueo de otra sesión.", max_segundos = "Mayor tiempo que lleva bloqueada una sesión, en segundos." }
+request = '''
+SELECT COUNT(*) sesiones_bloqueadas,
+       NVL(ROUND(MAX(s.wait_time_micro) / 1000000), 0) max_segundos
+  FROM v$session s
+ WHERE s.blocking_session IS NOT NULL
+   AND s.state = 'WAITING'
+   AND s.username IS NOT NULL
+   AND NOT EXISTS (SELECT 1 FROM v$session x WHERE x.sid = s.blocking_session AND x.type = 'BACKGROUND' AND s.blocking_instance = TO_NUMBER(SYS_CONTEXT('USERENV', 'INSTANCE')))
+   AND NOT EXISTS (SELECT 1 FROM all_users u WHERE u.username = s.username AND u.oracle_maintained = 'Y')
+'''
+
+# Detalle de bloqueos: quién bloquea a quién. Se quitan las sesiones
+# bloqueadas de usuarios de Oracle y las internas, sin usuario (esperas de
+# log file sync a LGWR, que no son bloqueos de LIBRA), no los bloqueadores: si
+# SYS bloquea a LIBRA, tiene que verse quién es. Tampoco las que esperan a un
+# proceso de fondo (BACKGROUND), como log file sync a LGWR: es la espera del
+# commit, no un bloqueo, y en la carga sigue contando como clase Commit. En RAC,
+# V$SESSION solo dice el tipo del bloqueador si es de esta instancia; si es de
+# otra, la fila se queda («otra instancia n»): saberlo exigiría GV$SESSION, que
+# es un grant nuevo.
+# En RAC, V$SESSION es de la instancia a la que conecta Pulse: el bloqueador se
+# cruza por SID solo si es de esta instancia (BLOCKING_INSTANCE o
+# FINAL_BLOCKING_INSTANCE = USERENV INSTANCE). Si es de otra, sus etiquetas van
+# a "-" y bloqueador_estado = "otra instancia <n>", en lugar de coger las de la
+# sesión local con el mismo SID.
+[[metric]]
+context = "bloqueo"
+labels = [ "sid", "usuario", "usuario_libra", "programa", "maquina", "usuario_so", "modulo", "evento", "objeto", "sql_id", "bloqueador", "bloqueador_final", "bloqueador_usuario_libra", "bloqueador_programa", "bloqueador_maquina", "bloqueador_estado", "bloqueador_sql_id" ]
+metricsdesc = { segundos = "Segundos que lleva bloqueada la sesión (con quién la bloquea, como U_BDBLQ)." }
+ignorezeroresult = true
+request = '''
+SELECT TO_CHAR(s.sid) sid,
+       NVL(s.username, '-') usuario,
+       NVL(REGEXP_SUBSTR(CASE WHEN REGEXP_LIKE(s.client_info, '^[0-9]+-[0-9]+$') AND REGEXP_LIKE(s.module, '^JOB[_ ]ALERTAS') THEN '|ALERTA ' || REGEXP_SUBSTR(s.client_info, '^[0-9]+') WHEN REGEXP_LIKE(s.client_info, '^LIBRA [^|]*[|]') THEN REGEXP_SUBSTR(s.client_info, '^[^|]*[|]([^|]*)', 1, 1, NULL, 1) || '|MENU LIBRA' WHEN s.client_info LIKE 'R:%' THEN SUBSTR(s.client_info, 3) WHEN INSTR(s.client_info, '|') > 0 THEN s.client_info ELSE '|' END, '^[^|]*'), '-') usuario_libra,
+       NVL(REGEXP_SUBSTR(CASE WHEN REGEXP_LIKE(s.client_info, '^[0-9]+-[0-9]+$') AND REGEXP_LIKE(s.module, '^JOB[_ ]ALERTAS') THEN '|ALERTA ' || REGEXP_SUBSTR(s.client_info, '^[0-9]+') WHEN REGEXP_LIKE(s.client_info, '^LIBRA [^|]*[|]') THEN REGEXP_SUBSTR(s.client_info, '^[^|]*[|]([^|]*)', 1, 1, NULL, 1) || '|MENU LIBRA' WHEN s.client_info LIKE 'R:%' THEN SUBSTR(s.client_info, 3) WHEN INSTR(s.client_info, '|') > 0 THEN s.client_info ELSE '|' END, '^[^|]*[|]([^|]*)', 1, 1, NULL, 1), NVL(SUBSTR(REGEXP_REPLACE(REGEXP_REPLACE(NVL(s.module, s.program), '^([/]|[A-Za-z]:[\])(.*[/\])?'), '(@| [(]).*$'), 1, 48), '-') || ' · ' || NVL(s.username, 'iniciando sesión')) programa,
+       NVL(SUBSTR(s.machine, 1, 64), '-') maquina,
+       NVL(SUBSTR(s.osuser, 1, 30), '-') usuario_so,
+       NVL(SUBSTR(s.module, 1, 48), '-') modulo,
+       s.event evento,
+       NVL2(o.object_name, o.owner || '.' || o.object_name, '-') objeto,
+       NVL(s.sql_id, '-') sql_id,
+       TO_CHAR(s.blocking_session) bloqueador,
+       TO_CHAR(NVL(s.final_blocking_session, s.blocking_session)) bloqueador_final,
+       NVL(REGEXP_SUBSTR(CASE WHEN REGEXP_LIKE(b.client_info, '^[0-9]+-[0-9]+$') AND REGEXP_LIKE(b.module, '^JOB[_ ]ALERTAS') THEN '|ALERTA ' || REGEXP_SUBSTR(b.client_info, '^[0-9]+') WHEN REGEXP_LIKE(b.client_info, '^LIBRA [^|]*[|]') THEN REGEXP_SUBSTR(b.client_info, '^[^|]*[|]([^|]*)', 1, 1, NULL, 1) || '|MENU LIBRA' WHEN b.client_info LIKE 'R:%' THEN SUBSTR(b.client_info, 3) WHEN INSTR(b.client_info, '|') > 0 THEN b.client_info ELSE '|' END, '^[^|]*'), '-') bloqueador_usuario_libra,
+       NVL(REGEXP_SUBSTR(CASE WHEN REGEXP_LIKE(b.client_info, '^[0-9]+-[0-9]+$') AND REGEXP_LIKE(b.module, '^JOB[_ ]ALERTAS') THEN '|ALERTA ' || REGEXP_SUBSTR(b.client_info, '^[0-9]+') WHEN REGEXP_LIKE(b.client_info, '^LIBRA [^|]*[|]') THEN REGEXP_SUBSTR(b.client_info, '^[^|]*[|]([^|]*)', 1, 1, NULL, 1) || '|MENU LIBRA' WHEN b.client_info LIKE 'R:%' THEN SUBSTR(b.client_info, 3) WHEN INSTR(b.client_info, '|') > 0 THEN b.client_info ELSE '|' END, '^[^|]*[|]([^|]*)', 1, 1, NULL, 1), NVL2(b.sid, NVL(SUBSTR(REGEXP_REPLACE(REGEXP_REPLACE(NVL(b.module, b.program), '^([/]|[A-Za-z]:[\])(.*[/\])?'), '(@| [(]).*$'), 1, 48), '-') || ' · ' || NVL(b.username, 'iniciando sesión'), '-')) bloqueador_programa,
+       NVL(SUBSTR(b.machine, 1, 64), '-') bloqueador_maquina,
+       CASE WHEN NVL2(s.final_blocking_session, s.final_blocking_instance, s.blocking_instance) <> TO_NUMBER(SYS_CONTEXT('USERENV', 'INSTANCE')) THEN 'otra instancia ' || TO_CHAR(NVL2(s.final_blocking_session, s.final_blocking_instance, s.blocking_instance)) ELSE NVL(b.status, '-') END bloqueador_estado,
+       NVL(NVL(b.sql_id, b.prev_sql_id), '-') bloqueador_sql_id,
+       ROUND(s.wait_time_micro / 1000000) segundos
+  FROM v$session s, v$session b, dba_objects o
+ WHERE s.blocking_session IS NOT NULL
+   AND s.state = 'WAITING'
+   AND s.username IS NOT NULL
+   AND NOT EXISTS (SELECT 1 FROM v$session x WHERE x.sid = s.blocking_session AND x.type = 'BACKGROUND' AND s.blocking_instance = TO_NUMBER(SYS_CONTEXT('USERENV', 'INSTANCE')))
+   AND b.sid(+) = CASE WHEN NVL2(s.final_blocking_session, s.final_blocking_instance, s.blocking_instance) = TO_NUMBER(SYS_CONTEXT('USERENV', 'INSTANCE')) THEN NVL(s.final_blocking_session, s.blocking_session) END
+   AND o.object_id(+) = s.row_wait_obj#
+   AND NOT EXISTS (SELECT 1 FROM all_users u WHERE u.username = s.username AND u.oracle_maintained = 'Y')
+'''
+
+# Procesos y sesiones frente a sus límites (parámetros de la instancia)
+# Texto (enmascarado), esquema y módulo de las SQL que están ahora en sesiones
+# activas o bloqueadoras. Valor 1 (información): los dashboards lo cruzan por
+# sql_id. Literales de texto y números sustituidos por ? (privacidad); las
+# sentencias con IDENTIFIED BY (GRANT incluido), CREATE/ALTER USER, DATABASE LINK
+# o ADMINISTER KEY MANAGEMENT se omiten enteras, decidido sin los comentarios.
+# Si el texto tiene -- o /*, primero se quitan los comentarios (texto_sc) con
+# una regex que salta los literales '...', los q'[...]' y los identificadores
+# "..." (un "A--B" no tapa lo que sigue; issue #55), y la omisión y el
+# enmascarado se hacen sobre ese texto: un apóstrofo en un comentario
+# (/* don't */, -- it's) ya no desfasa las comillas ni deja literales a la
+# vista. Las pistas /*+ ... */ también se quitan. top_sql usa la misma CASE.
+# Al enmascarar, los identificadores "..." se conservan (un "it's" no desfasa
+# las comillas) y los q'[...]' y nq'...' pasan enteros a '?', con cualquier
+# delimitador.
+# Si el cursor hijo ya ha salido de V$SQL, el texto se toma de V$SQLSTATS
+# (conserva el SQL_TEXT, 1.000 caracteres; COALESCE solo lo busca entonces),
+# con el mismo enmascarado; sin texto en ninguna, "Texto no disponible".
+# Acceso a V$SQL por sql_id + child_number (subconsulta escalar): usa el índice
+# interno; un IN o un join sobre V$SQL la recorre entera y cuesta 100 veces más.
+# Mismo criterio que sesiones_detalle y bloqueo: sin las sesiones activas de
+# usuarios de Oracle, pero con las SQL de todos los bloqueadores. En RAC,
+# V$SESSION solo ve la instancia propia: el bloqueador se busca solo si está en
+# ella (BLOCKING_INSTANCE), para no cruzar el SID con otra sesión.
+[[metric]]
+context = "sql_texto"
+labels = [ "sql_id", "texto", "esquema", "modulo" ]
+metricsdesc = { info = "Texto enmascarado (150 caracteres), esquema y módulo de una SQL activa." }
+scrapeinterval = "1m"
+querytimeout = "10s"
+ignorezeroresult = true
+request = '''
+SELECT y.sql_id,
+       NVL(CASE WHEN REGEXP_LIKE(REGEXP_REPLACE(y.texto_bd, '/\*.*?\*/|--[^' || CHR(10) || ']*', ' ', 1, 0, 'n'), 'IDENTIFIED[[:space:]]+BY|GRANT[[:space:]].*IDENTIFIED|(CREATE|ALTER)[[:space:]]+USER|DATABASE[[:space:]]+LINK|ADMINISTER[[:space:]]+KEY[[:space:]]+MANAGEMENT', 'in') THEN '[sentencia de seguridad omitida]' WHEN REGEXP_LIKE(y.texto_sc, 'IDENTIFIED[[:space:]]+BY|GRANT[[:space:]].*IDENTIFIED|(CREATE|ALTER)[[:space:]]+USER|DATABASE[[:space:]]+LINK|ADMINISTER[[:space:]]+KEY[[:space:]]+MANAGEMENT', 'in') THEN '[sentencia de seguridad omitida]' ELSE SUBSTR(TRIM(REGEXP_REPLACE(REGEXP_REPLACE(REPLACE(REGEXP_REPLACE(y.texto_sc, '("[^"]*")|"[^"]*$|[nN]?[qQ]' || CHR(39) || '(\[.*?(\]' || CHR(39) || '|$)|\{.*?(\}' || CHR(39) || '|$)|\(.*?(\)' || CHR(39) || '|$)|<.*?(>' || CHR(39) || '|$)|([^[{(<]).*?(\7' || CHR(39) || '|$))|' || CHR(39) || '(' || CHR(39) || '' || CHR(39) || '|[^' || CHR(39) || '])*(' || CHR(39) || '|$)', '\1' || CHR(39) || '?' || CHR(39), 1, 0, 'n'), '"' || CHR(39) || '?' || CHR(39), '"'), '([^A-Za-z0-9_$#:."])[0-9]+([.][0-9]+)?', '\1?'), '[[:space:]]+', ' ')), 1, 150) END, 'Texto no disponible') texto,
+       y.esquema,
+       y.modulo,
+       1 info
+  FROM (SELECT z.sql_id, z.texto_bd,
+               CASE WHEN INSTR(z.texto_bd, '--') > 0 OR INSTR(z.texto_bd, '/*') > 0 THEN REGEXP_REPLACE(z.texto_bd, '("[^"]*("|$)|[nN]?[qQ]' || CHR(39) || '(\[.*?(\]' || CHR(39) || '|$)|\{.*?(\}' || CHR(39) || '|$)|\(.*?(\)' || CHR(39) || '|$)|<.*?(>' || CHR(39) || '|$)|([^[{(<]).*?(\8' || CHR(39) || '|$))|' || CHR(39) || '(' || CHR(39) || CHR(39) || '|[^' || CHR(39) || '])*(' || CHR(39) || '|$))|/\*.*?(\*/|$)|--[^' || CHR(10) || ']*', '\1 ', 1, 0, 'n') ELSE z.texto_bd END texto_sc,
+               z.esquema, z.modulo
+          FROM (SELECT x.sql_id,
+                       COALESCE((SELECT SUBSTR(q.sql_text, 1, 600) FROM v$sql q WHERE q.sql_id = x.sql_id AND q.child_number = x.hijo), (SELECT SUBSTR(st.sql_text, 1, 600) FROM v$sqlstats st WHERE st.sql_id = x.sql_id AND ROWNUM = 1)) texto_bd,
+                       NVL((SELECT q.parsing_schema_name FROM v$sql q WHERE q.sql_id = x.sql_id AND q.child_number = x.hijo), '-') esquema,
+                       NVL((SELECT SUBSTR(q.module, 1, 48) FROM v$sql q WHERE q.sql_id = x.sql_id AND q.child_number = x.hijo), '-') modulo
+                  FROM (SELECT u.sql_id, MIN(u.hijo) hijo
+                          FROM (SELECT s.sql_id, s.sql_child_number hijo
+                                  FROM v$session s
+                                 WHERE s.type = 'USER'
+                                   AND s.status = 'ACTIVE'
+                                   AND s.sql_id IS NOT NULL
+                                   AND NVL(s.client_info, '-') <> 'oracledb_exporter'
+                                   AND NOT EXISTS (SELECT 1 FROM all_users u WHERE u.username = s.username AND u.oracle_maintained = 'Y')
+                                UNION ALL
+                                SELECT NVL(b.sql_id, b.prev_sql_id),
+                                       DECODE(b.sql_id, NULL, b.prev_child_number, b.sql_child_number)
+                                  FROM v$session s, v$session b
+                                 WHERE s.blocking_session IS NOT NULL
+                                   AND b.sid = s.blocking_session
+                                   AND s.blocking_instance = SYS_CONTEXT('USERENV', 'INSTANCE')
+                                   AND NVL(b.sql_id, b.prev_sql_id) IS NOT NULL) u
+                         GROUP BY u.sql_id) x
+                 WHERE ROWNUM <= 100) z) y
+'''
+
+# Sesiones en base de datos (pestaña "Sesiones en Base de Datos" de U_BDBLQ).
+# spid (proceso de BD), proceso_cliente (V$SESSION.PROCESS: el PID del frmweb
+# en las pantallas de Forms) y puerto_cliente cruzan frmweb -> SID -> proceso
+# de BD sin lsof. Sin los esquemas mantenidos por Oracle.
+# Cardinalidad: cada sesión es una serie, así que solo lleva etiquetas que no
+# cambian mientras vive la sesión, más programa y estado (las usan el filtro y el
+# orden de los paneles) y módulo (identifica las sesiones de IA, con módulo
+# claude-..., y de otras herramientas, como el informe Statspack). Medido en
+# LATEST, las que cambian suman un 5 % de series. Evento y sql_id cambian a
+# cada llamada y ya están, por usuario y programa, en sesiones_detalle: aquí no
+# van. Sin las sesiones sin usuario (USERNAME nulo: conexiones a medio abrir del
+# pool JDBC), que eran el 40 % de las series.
+[[metric]]
+context = "sesion_bd"
+labels = [ "sid", "serial", "usuario", "usuario_libra", "programa", "maquina", "usuario_so", "programa_so", "modulo", "estado", "spid", "proceso_cliente", "puerto_cliente" ]
+metricsdesc = { segundos = "Segundos desde la última llamada (LAST_CALL_ET).", pga_mb = "Memoria PGA usada por el proceso (MB)." }
+scrapeinterval = "1m"
+ignorezeroresult = true
+request = '''
+SELECT sid, serial, usuario, usuario_libra, programa, maquina, usuario_so, programa_so, modulo, estado, spid, proceso_cliente, puerto_cliente, segundos, pga_mb
+  FROM (SELECT TO_CHAR(s.sid) sid,
+               TO_CHAR(s.serial#) serial,
+               NVL(s.username, '-') usuario,
+               NVL(REGEXP_SUBSTR(CASE WHEN REGEXP_LIKE(s.client_info, '^[0-9]+-[0-9]+$') AND REGEXP_LIKE(s.module, '^JOB[_ ]ALERTAS') THEN '|ALERTA ' || REGEXP_SUBSTR(s.client_info, '^[0-9]+') WHEN REGEXP_LIKE(s.client_info, '^LIBRA [^|]*[|]') THEN REGEXP_SUBSTR(s.client_info, '^[^|]*[|]([^|]*)', 1, 1, NULL, 1) || '|MENU LIBRA' WHEN s.client_info LIKE 'R:%' THEN SUBSTR(s.client_info, 3) WHEN INSTR(s.client_info, '|') > 0 THEN s.client_info ELSE '|' END, '^[^|]*'), '-') usuario_libra,
+               NVL(REGEXP_SUBSTR(CASE WHEN REGEXP_LIKE(s.client_info, '^[0-9]+-[0-9]+$') AND REGEXP_LIKE(s.module, '^JOB[_ ]ALERTAS') THEN '|ALERTA ' || REGEXP_SUBSTR(s.client_info, '^[0-9]+') WHEN REGEXP_LIKE(s.client_info, '^LIBRA [^|]*[|]') THEN REGEXP_SUBSTR(s.client_info, '^[^|]*[|]([^|]*)', 1, 1, NULL, 1) || '|MENU LIBRA' WHEN s.client_info LIKE 'R:%' THEN SUBSTR(s.client_info, 3) WHEN INSTR(s.client_info, '|') > 0 THEN s.client_info ELSE '|' END, '^[^|]*[|]([^|]*)', 1, 1, NULL, 1), NVL(SUBSTR(REGEXP_REPLACE(REGEXP_REPLACE(NVL(s.module, s.program), '^([/]|[A-Za-z]:[\])(.*[/\])?'), '(@| [(]).*$'), 1, 48), '-') || ' · ' || NVL(s.username, 'iniciando sesión')) programa,
+               NVL(SUBSTR(s.machine, 1, 64), '-') maquina,
+               NVL(SUBSTR(s.osuser, 1, 30), '-') usuario_so,
+               NVL(SUBSTR(s.program, 1, 48), '-') programa_so,
+               NVL(SUBSTR(s.module, 1, 48), '-') modulo,
+               s.status estado,
+               NVL(p.spid, '-') spid,
+               NVL(SUBSTR(s.process, 1, 24), '-') proceso_cliente,
+               NVL(TO_CHAR(s.port), '-') puerto_cliente,
+               s.last_call_et segundos,
+               ROUND(NVL(p.pga_used_mem, 0) / 1048576, 1) pga_mb
+          FROM v$session s, v$process p
+         WHERE s.type = 'USER'
+           AND s.username IS NOT NULL
+           AND p.addr(+) = s.paddr
+           AND NVL(s.client_info, '-') <> 'oracledb_exporter'
+           AND NVL(s.module, '-') NOT LIKE 'oracledb_exporter@%'
+           AND NOT EXISTS (SELECT 1 FROM all_users u WHERE u.username = s.username AND u.oracle_maintained = 'Y')
+         ORDER BY DECODE(s.status, 'ACTIVE', 0, 1), s.last_call_et DESC)
+ WHERE ROWNUM <= 500
+'''
+
+# Límite de procesos: es de la instancia (desde un PDB, v$process ya devuelve
+# todos los procesos), así que se lee una vez por CDB.
+# grupo: instancia
+[[metric]]
+context = "limites"
+metricsdesc = { procesos = "Procesos actuales.", procesos_limite = "Parámetro processes." }
+request = '''
+SELECT (SELECT COUNT(*) FROM v$process) procesos,
+       (SELECT TO_NUMBER(p.value) FROM v$parameter p WHERE p.name = 'processes') procesos_limite
+  FROM dual
+'''
+
+# Límite de sesiones: cada PDB puede tener el suyo (sessions es modificable
+# por PDB) y v$session solo trae las del PDB, así que se lee en cada PDB.
+[[metric]]
+context = "limites"
+metricsdesc = { sesiones = "Sesiones actuales.", sesiones_limite = "Parámetro sessions." }
+request = '''
+SELECT (SELECT COUNT(*) FROM v$session) sesiones,
+       (SELECT TO_NUMBER(p.value) FROM v$parameter p WHERE p.name = 'sessions') sesiones_limite
+  FROM dual
+'''
+
+# Tiempos del sistema operativo del servidor de BD (contadores, centésimas)
+# grupo: instancia
+[[metric]]
+context = "so_tiempo"
+labels = [ "tipo" ]
+metricsdesc = { cs = "Tiempo acumulado de CPU del servidor de BD por tipo, en centésimas de segundo." }
+metricstype = { cs = "counter" }
+ignorezeroresult = true
+request = '''
+SELECT LOWER(o.stat_name) tipo,
+       o.value cs
+  FROM v$osstat o
+ WHERE o.stat_name IN ('BUSY_TIME', 'IDLE_TIME', 'USER_TIME', 'SYS_TIME', 'IOWAIT_TIME')
+'''
+
+# Valores instantáneos del servidor de BD
+# grupo: instancia
+[[metric]]
+context = "so"
+labels = [ "dato" ]
+metricsdesc = { valor = "Dato instantáneo del servidor de BD (CPUs, carga, memoria)." }
+ignorezeroresult = true
+request = '''
+SELECT LOWER(o.stat_name) dato,
+       o.value valor
+  FROM v$osstat o
+ WHERE o.stat_name IN ('NUM_CPUS', 'LOAD', 'PHYSICAL_MEMORY_BYTES', 'FREE_MEMORY_BYTES')
+'''
+
+# Memoria de la instancia: SGA por componente y PGA. Son datos de instancia
+# (desde un PDB, V$PGASTAT solo da la PGA del propio PDB), así que se lee una
+# vez por CDB. Desde CDB$ROOT con CONTAINER_DATA=ALL, V$PGASTAT trae además una
+# fila por PDB: se filtra la de la instancia (con_id 0) o la del contenedor actual.
+# sga_total = tamaño máximo de SGA menos la memoria SGA libre. pga_limite no se
+# publica si pga_aggregate_limit = 0 (sin límite).
+# grupo: instancia
+[[metric]]
+context = "memoria"
+labels = [ "componente" ]
+metricsdesc = { bytes = "Memoria de la instancia en bytes por componente: sga_total, sga_maximo, sga_buffer_cache, sga_shared_pool, sga_large_pool, sga_java_pool, sga_streams_pool, sga_inmemory, sga_redo_buffers, sga_fija, pga_asignada, pga_en_uso, pga_pico, pga_objetivo y pga_limite." }
+request = '''
+SELECT c.componente,
+       c.valor bytes
+  FROM (SELECT DECODE(g.name,
+                      'Maximum SGA Size', 'sga_maximo',
+                      'Buffer Cache Size', 'sga_buffer_cache',
+                      'Shared Pool Size', 'sga_shared_pool',
+                      'Large Pool Size', 'sga_large_pool',
+                      'Java Pool Size', 'sga_java_pool',
+                      'Streams Pool Size', 'sga_streams_pool',
+                      'In-Memory Area Size', 'sga_inmemory',
+                      'Redo Buffers', 'sga_redo_buffers',
+                      'Fixed SGA Size', 'sga_fija') componente,
+               g.bytes valor
+          FROM v$sgainfo g
+         WHERE g.name IN ('Maximum SGA Size', 'Buffer Cache Size', 'Shared Pool Size',
+                          'Large Pool Size', 'Java Pool Size', 'Streams Pool Size',
+                          'In-Memory Area Size', 'Redo Buffers', 'Fixed SGA Size')
+        UNION ALL
+        SELECT 'sga_total',
+               SUM(CASE WHEN g.name = 'Maximum SGA Size' THEN g.bytes ELSE 0 END)
+             - SUM(CASE WHEN g.name = 'Free SGA Memory Available' THEN g.bytes ELSE 0 END)
+          FROM v$sgainfo g
+         WHERE g.name IN ('Maximum SGA Size', 'Free SGA Memory Available')
+        UNION ALL
+        SELECT DECODE(p.name,
+                      'total PGA allocated', 'pga_asignada',
+                      'total PGA inuse', 'pga_en_uso',
+                      'maximum PGA allocated', 'pga_pico',
+                      'aggregate PGA target parameter', 'pga_objetivo') componente,
+               p.value valor
+          FROM v$pgastat p
+         WHERE p.name IN ('total PGA allocated', 'total PGA inuse',
+                          'maximum PGA allocated', 'aggregate PGA target parameter')
+           AND p.con_id IN (0, TO_NUMBER(SYS_CONTEXT('USERENV', 'CON_ID')))
+        UNION ALL
+        SELECT 'pga_limite',
+               TO_NUMBER(r.value)
+          FROM v$parameter r
+         WHERE r.name = 'pga_aggregate_limit'
+           AND r.value <> '0') c
+'''
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Cada 1 min
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Ocupación de tablespaces (vista ligera; NUNCA dba_free_space en polling).
+# TEMP también sale de DBA_TABLESPACE_USAGE_METRICS: su USED_SPACE son los
+# bloques en uso ahora en segmentos temporales (V$SORT_SEGMENT). Antes salía de
+# DBA_TEMP_FREE_SPACE, que en DESAENTORNO y LATEST da TEMP al 96,7 % siete días
+# seguidos (960 GB de 1 TB) cuando en uso hay 55 MB (0,17 %).
+[[metric]]
+context = "tablespace"
+labels = [ "tablespace", "tipo" ]
+metricsdesc = { usado_bytes = "Bytes usados (en TEMP, en uso ahora por segmentos temporales).", maximo_bytes = "Tamaño máximo (con autoextend).", libre_bytes = "Bytes libres hasta el máximo.", usado_pct = "Porcentaje usado sobre el máximo." }
+scrapeinterval = "1m"
+request = '''
+SELECT t.tablespace_name tablespace,
+       t.contents tipo,
+       t.block_size * m.used_space usado_bytes,
+       t.block_size * m.tablespace_size maximo_bytes,
+       t.block_size * (m.tablespace_size - m.used_space) libre_bytes,
+       ROUND(m.used_percent, 2) usado_pct
+  FROM dba_tablespace_usage_metrics m,
+       dba_tablespaces t
+ WHERE m.tablespace_name = t.tablespace_name
+'''
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Cada 5 min
+# ─────────────────────────────────────────────────────────────────────────────
+
+# SQL activas en los últimos 15 min: unión de los 20 primeros por tiempo, CPU,
+# lecturas lógicas, lecturas físicas, ejecuciones y llamadas PL/SQL por tiempo
+# (como mucho 120).
+# V$SQLSTATS tiene una fila por sql_id y plan: se suman los planes para que
+# cada sql_id sea una sola serie. Contadores acumulados: en Grafana, increase().
+# Sin las SQL cuyo esquema de parseo (V$SQL.PARSING_SCHEMA_NAME; V$SQLSTATS no
+# lo tiene) es de Oracle: se quitan antes de sacar los top, para que el SQL
+# recursivo de SYS no deje fuera al de la aplicación.
+# Tampoco entran las SQL del propio usuario del exporter (USER, PULSE_MON):
+# en LATEST eran 40 de 95 series.
+# El texto viaja en bruto (texto_bd, 600 caracteres) y se enmascara solo en las
+# 120 filas finales: enmascarar los ~1.000 sql_id activos costaba 2,9 s de CPU
+# y, con la BD cargada, podía pasar el querytimeout de 10 s.
+# El esquema, del primer hijo de V$SQL (ROWNUM = 1): con MAX se recorren todos
+# los hijos de cada sql_id y la consulta cuesta un 50 % más (DESAENTORNO, ~1.000
+# sql_id activos); así cuesta lo mismo que sin el filtro.
+# En la misma subconsulta escalar salen COMMAND_TYPE y PROGRAM_ID (V$SQLSTATS
+# no los tiene): tipo = PL/SQL (command_type 47, llamadas BEGIN ... END) o SQL,
+# con un criterio más, los 20 PL/SQL con más tiempo; paquete y linea = objeto
+# PL/SQL y línea que lanzaron la SQL (PROGRAM_ID en DBA_OBJECTS y
+# PROGRAM_LINE#), buscados solo para las filas finales; "-" = no viene de
+# PL/SQL. Solo cuentan los objetos con código (PACKAGE BODY, PACKAGE,
+# PROCEDURE, FUNCTION, TRIGGER y TYPE BODY): PROGRAM_ID también resuelve a
+# índices, tablas, vistas y segmentos LOB (SYS_IL/SYS_LOB), también en BD de
+# un solo contenedor (no es un cruce entre PDB): esas filas van con "-".
+# llamada (solo en PL/SQL) = PAQUETE.PROCEDIMIENTO llamado, sacado del texto:
+# lo que sigue a BEGIN (con o sin ":x :=") o, si es un DECLARE, el primer PK*.x
+# del texto.
+[[metric]]
+context = "top_sql"
+labels = [ "sql_id", "texto", "esquema", "modulo", "tipo", "paquete", "linea", "llamada" ]
+metricsdesc = { ejecuciones = "Ejecuciones acumuladas.", segundos = "Tiempo total acumulado (s).", cpu_segundos = "CPU acumulada (s).", lecturas_logicas = "Lecturas lógicas acumuladas.", lecturas_fisicas = "Lecturas físicas acumuladas.", espera_disco_segundos = "Espera de E/S de usuario acumulada (s).", espera_bloqueos_segundos = "Espera de clase Application (bloqueos de filas) acumulada (s).", espera_concurrencia_segundos = "Espera de clase Concurrency acumulada (s).", filas = "Filas procesadas acumuladas.", ultima_actividad = "Última actividad (LAST_ACTIVE_TIME) en segundos desde 1970, UTC." }
+metricstype = { ejecuciones = "counter", segundos = "counter", cpu_segundos = "counter", lecturas_logicas = "counter", lecturas_fisicas = "counter", espera_disco_segundos = "counter", espera_bloqueos_segundos = "counter", espera_concurrencia_segundos = "counter", filas = "counter" }
+scrapeinterval = "5m"
+querytimeout = "10s"
+ignorezeroresult = true
+request = '''
+SELECT t.sql_id, t.texto, t.esquema, t.modulo, t.tipo, t.paquete, t.linea,
+       CASE WHEN t.tipo_sentencia = 47
+            THEN NVL(REPLACE(UPPER(NVL(REGEXP_SUBSTR(t.texto, '^\s*BEGIN\s+(:?[A-Za-z0-9_$#]+\s*:=\s*)?"?([A-Za-z][A-Za-z0-9_$#"]*([.][A-Za-z0-9_$#"]+){0,2})', 1, 1, 'i', 2),
+                                   REGEXP_SUBSTR(t.texto, '(^|[^A-Za-z0-9_$#.])(PK[A-Za-z0-9_$#]*[.][A-Za-z0-9_$#]+)', 1, 1, 'i', 2))), '"'), '-')
+            ELSE '-' END llamada,
+       t.ejecuciones, t.segundos, t.cpu_segundos, t.lecturas_logicas, t.lecturas_fisicas,
+       t.espera_disco_segundos, t.espera_bloqueos_segundos, t.espera_concurrencia_segundos, t.filas, t.ultima_actividad
+  FROM (SELECT y.sql_id,
+               NVL(CASE WHEN REGEXP_LIKE(REGEXP_REPLACE(y.texto_bd, '/\*.*?\*/|--[^' || CHR(10) || ']*', ' ', 1, 0, 'n'), 'IDENTIFIED[[:space:]]+BY|GRANT[[:space:]].*IDENTIFIED|(CREATE|ALTER)[[:space:]]+USER|DATABASE[[:space:]]+LINK|ADMINISTER[[:space:]]+KEY[[:space:]]+MANAGEMENT', 'in') THEN '[sentencia de seguridad omitida]' WHEN REGEXP_LIKE(y.texto_sc, 'IDENTIFIED[[:space:]]+BY|GRANT[[:space:]].*IDENTIFIED|(CREATE|ALTER)[[:space:]]+USER|DATABASE[[:space:]]+LINK|ADMINISTER[[:space:]]+KEY[[:space:]]+MANAGEMENT', 'in') THEN '[sentencia de seguridad omitida]' ELSE SUBSTR(TRIM(REGEXP_REPLACE(REGEXP_REPLACE(REPLACE(REGEXP_REPLACE(y.texto_sc, '("[^"]*")|"[^"]*$|[nN]?[qQ]' || CHR(39) || '(\[.*?(\]' || CHR(39) || '|$)|\{.*?(\}' || CHR(39) || '|$)|\(.*?(\)' || CHR(39) || '|$)|<.*?(>' || CHR(39) || '|$)|([^[{(<]).*?(\7' || CHR(39) || '|$))|' || CHR(39) || '(' || CHR(39) || '' || CHR(39) || '|[^' || CHR(39) || '])*(' || CHR(39) || '|$)', '\1' || CHR(39) || '?' || CHR(39), 1, 0, 'n'), '"' || CHR(39) || '?' || CHR(39), '"'), '([^A-Za-z0-9_$#:."])[0-9]+([.][0-9]+)?', '\1?'), '[[:space:]]+', ' ')), 1, 150) END, '-') texto,
+               NVL(y.esquema, '-') esquema,
+               NVL((SELECT SUBSTR(MAX(q2.module), 1, 48) FROM v$sql q2 WHERE q2.sql_id = y.sql_id), '-') modulo,
+               DECODE(y.tipo_sentencia, 47, 'PL/SQL', 'SQL') tipo,
+               y.tipo_sentencia,
+               NVL((SELECT o.object_name FROM dba_objects o WHERE o.object_id = y.programa AND o.object_type IN ('PACKAGE BODY', 'PACKAGE', 'PROCEDURE', 'FUNCTION', 'TRIGGER', 'TYPE BODY')), '-') paquete,
+               CASE WHEN EXISTS (SELECT 1 FROM dba_objects o WHERE o.object_id = y.programa AND o.object_type IN ('PACKAGE BODY', 'PACKAGE', 'PROCEDURE', 'FUNCTION', 'TRIGGER', 'TYPE BODY')) THEN TO_CHAR(y.linea) ELSE '-' END linea,
+               y.ejecuciones, y.segundos, y.cpu_segundos, y.lecturas_logicas, y.lecturas_fisicas,
+               y.espera_disco_segundos, y.espera_bloqueos_segundos, y.espera_concurrencia_segundos, y.filas, y.ultima_actividad
+          FROM (SELECT r.sql_id, r.texto_bd,
+                       CASE WHEN INSTR(r.texto_bd, '--') > 0 OR INSTR(r.texto_bd, '/*') > 0 THEN REGEXP_REPLACE(r.texto_bd, '("[^"]*("|$)|[nN]?[qQ]' || CHR(39) || '(\[.*?(\]' || CHR(39) || '|$)|\{.*?(\}' || CHR(39) || '|$)|\(.*?(\)' || CHR(39) || '|$)|<.*?(>' || CHR(39) || '|$)|([^[{(<]).*?(\8' || CHR(39) || '|$))|' || CHR(39) || '(' || CHR(39) || CHR(39) || '|[^' || CHR(39) || '])*(' || CHR(39) || '|$))|/\*.*?(\*/|$)|--[^' || CHR(10) || ']*', '\1 ', 1, 0, 'n') ELSE r.texto_bd END texto_sc,
+                       r.esquema, r.tipo_sentencia, r.programa, r.linea,
+                       r.ejecuciones, r.segundos, r.cpu_segundos, r.lecturas_logicas, r.lecturas_fisicas,
+                       r.espera_disco_segundos, r.espera_bloqueos_segundos, r.espera_concurrencia_segundos, r.filas, r.ultima_actividad
+                  FROM (SELECT g.sql_id, g.texto_bd, g.esquema, g.tipo_sentencia, g.programa, g.linea, g.ejecuciones, g.segundos, g.cpu_segundos,
+                               g.lecturas_logicas, g.lecturas_fisicas, g.espera_disco_segundos,
+                               g.espera_bloqueos_segundos, g.espera_concurrencia_segundos, g.filas, g.ultima_actividad,
+                               ROW_NUMBER() OVER (ORDER BY g.segundos DESC) n_tiempo,
+                               ROW_NUMBER() OVER (ORDER BY g.cpu_segundos DESC) n_cpu,
+                               ROW_NUMBER() OVER (ORDER BY g.lecturas_logicas DESC) n_logicas,
+                               ROW_NUMBER() OVER (ORDER BY g.lecturas_fisicas DESC) n_fisicas,
+                               ROW_NUMBER() OVER (ORDER BY g.ejecuciones DESC) n_ejecuciones,
+                               ROW_NUMBER() OVER (ORDER BY DECODE(g.tipo_sentencia, 47, 0, 1), g.segundos DESC) n_plsql
+                          FROM (SELECT e.sql_id, e.texto_bd,
+                                       REGEXP_SUBSTR(e.datos, '^[^|]*') esquema,
+                                       TO_NUMBER(REGEXP_SUBSTR(e.datos, '^[^|]*[|]([^|]*)', 1, 1, NULL, 1)) tipo_sentencia,
+                                       TO_NUMBER(REGEXP_SUBSTR(e.datos, '^[^|]*[|][^|]*[|]([^|]*)', 1, 1, NULL, 1)) programa,
+                                       TO_NUMBER(REGEXP_SUBSTR(e.datos, '[^|]*$')) linea,
+                                       e.ejecuciones, e.segundos, e.cpu_segundos, e.lecturas_logicas, e.lecturas_fisicas,
+                                       e.espera_disco_segundos, e.espera_bloqueos_segundos, e.espera_concurrencia_segundos,
+                                       e.filas, e.ultima_actividad
+                          FROM (SELECT q.sql_id,
+                                       SUBSTR(MAX(q.sql_text), 1, 600) texto_bd,
+                                       (SELECT q2.parsing_schema_name || '|' || q2.command_type || '|' || q2.program_id || '|' || q2.program_line# FROM v$sql q2 WHERE q2.sql_id = q.sql_id AND ROWNUM = 1) datos,
+                                       SUM(q.executions) ejecuciones,
+                                       ROUND(SUM(q.elapsed_time) / 1000000, 3) segundos,
+                                       ROUND(SUM(q.cpu_time) / 1000000, 3) cpu_segundos,
+                                       SUM(q.buffer_gets) lecturas_logicas,
+                                       SUM(q.disk_reads) lecturas_fisicas,
+                                       ROUND(SUM(q.user_io_wait_time) / 1000000, 3) espera_disco_segundos,
+                                       ROUND(SUM(q.application_wait_time) / 1000000, 3) espera_bloqueos_segundos,
+                                       ROUND(SUM(q.concurrency_wait_time) / 1000000, 3) espera_concurrencia_segundos,
+                                       SUM(q.rows_processed) filas,
+                                       ROUND((MAX(q.last_active_time) - TO_DATE('01-01-1970', 'DD-MM-YYYY')
+                                              - (SYSDATE - CAST(SYS_EXTRACT_UTC(SYSTIMESTAMP) AS DATE))) * 86400) ultima_actividad
+                                  FROM v$sqlstats q
+                                 GROUP BY q.sql_id
+                                HAVING MAX(q.last_active_time) > SYSDATE - 15 / 1440) e) g
+                         WHERE NOT EXISTS (SELECT 1 FROM all_users u WHERE u.username = g.esquema AND u.oracle_maintained = 'Y')
+                           AND NVL(g.esquema, '-') <> USER) r
+                 WHERE (r.n_tiempo <= 20
+                        OR r.n_cpu <= 20
+                        OR r.n_logicas <= 20
+                        OR r.n_fisicas <= 20
+                        OR r.n_ejecuciones <= 20
+                        OR (r.n_plsql <= 20 AND r.tipo_sentencia = 47))
+                   AND ROWNUM <= 120) y) t
+'''
+
+# Objetos inválidos por propietario y tipo, sin los de esquemas de Oracle. Sin
+# colector de total: sería otra lectura entera de DBA_OBJECTS. El total es
+# sum(oracledb_invalidos_detalle_objetos) or vector(0) (sin filas no hay serie).
+[[metric]]
+context = "invalidos_detalle"
+labels = [ "propietario", "tipo" ]
+metricsdesc = { objetos = "Objetos inválidos por propietario y tipo." }
+scrapeinterval = "5m"
+ignorezeroresult = true
+request = '''
+SELECT o.owner propietario,
+       o.object_type tipo,
+       COUNT(*) objetos
+  FROM dba_objects o
+ WHERE o.status = 'INVALID'
+   AND NOT EXISTS (SELECT 1 FROM all_users u WHERE u.username = o.owner AND u.oracle_maintained = 'Y')
+ GROUP BY o.owner, o.object_type
+'''
+
+# Jobs del scheduler con ejecuciones fallidas en la última hora (sin los de
+# esquemas de Oracle). Sin colector de total, como invalidos_detalle: el total es
+# sum(oracledb_jobs_fallidos_detalle_fallos) or vector(0). El nombre va en
+# nombre_job: una etiqueta job chocaría con la del scrape y Prometheus la
+# guardaría como exported_job.
+[[metric]]
+context = "jobs_fallidos_detalle"
+labels = [ "propietario", "nombre_job" ]
+metricsdesc = { fallos = "Ejecuciones no correctas del job en la última hora." }
+scrapeinterval = "5m"
+ignorezeroresult = true
+request = '''
+SELECT d.owner propietario,
+       d.job_name nombre_job,
+       COUNT(*) fallos
+  FROM dba_scheduler_job_run_details d
+ WHERE d.log_date > SYSTIMESTAMP - INTERVAL '1' HOUR
+   AND d.status <> 'SUCCEEDED'
+   AND NOT EXISTS (SELECT 1 FROM all_users u WHERE u.username = d.owner AND u.oracle_maintained = 'Y')
+ GROUP BY d.owner, d.job_name
+'''
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Alertas de LIBRA (PKALRT / PKALRTJOB). Bloque propio: cada [[metric]] falla
+# por separado si falta su permiso (ORA-00942) y el resto sigue.
+# ALRT_ALERTAS, ALRT_ALERTAS_COLA, ALRT_ALERTAS_AUX, ALRT_ERRORES_LOG y ALRT_JOB
+# son del esquema de LIBRA: crear_usuario_pulse.sql concede SELECT y crea un
+# sinónimo privado con el mismo nombre, como con KILL_SESSION_LOG. Los jobs se
+# buscan en DBA_SCHEDULER_JOBS del dueño de esas tablas (el del sinónimo
+# ALRT_JOB en USER_SYNONYMS), así que no salen los de Oracle ni los de otros
+# esquemas.
+# Privacidad: labels solo alerta (número), tipo (ALRT_ALERTAS.TAREA_PROGRAMADA:
+# N, S, T, G, Z, R, E), modo y grupo (RSRC_GROUP, "-" sin grupo). Nada de
+# descripción, textos, destinatarios, parámetros, usuarios ni id de cola.
+# modo = ALRT_ALERTAS_COLA.EJECUTAR_TIEMPO_REAL: motor (N, JOB_ALERTAS o
+# JOB_ALERTAS_GR_<n>), tiempo_real (R, JOB_ALERTA_<n>) o job_cola (S,
+# JOB_COLA_<n>_<id_cola>).
+# Fechas: PKALRT las graba con F_CURRENT_DATE (CURRENT_DATE con la zona de
+# MENU_PARAM.ZONA_HORARIA_ALERTAS); aquí se comparan con SYSDATE, es decir, se
+# supone esa zona igual a la del servidor de BD, como en DESAENTORNO.
+# Coste medido en DESAENTORNO (CPU por ejecución): ejecución 6 ms, cola 3 ms,
+# errores 3 ms, última 4 ms, motor 64 ms y sin job 36 ms (DBA_SCHEDULER_JOBS es
+# la vista cara: por eso esas dos van cada minuto).
+# ═════════════════════════════════════════════════════════════════════════════
+
+# Alertas en ejecución (STATUS = 'EN PROCESO'), agrupadas para que dos
+# ejecuciones de la misma alerta no repitan serie. Huérfana: EN PROCESO sin
+# ninguna sesión cuyo CLIENT_INFO sea <alerta>-<id_cola> (el que pone PKALRT al
+# procesarla); una sola lectura de V$SESSION. En RAC solo se ven las sesiones de
+# la instancia a la que conecta Pulse. umbral_segundos =
+# ALRT_ALERTAS.SEGUNDOS_ALERTA_X_TIEMP_EXC (0 = sin umbral).
+[[metric]]
+context = "alrt_ejecucion"
+labels = [ "alerta", "tipo", "modo", "grupo" ]
+metricsdesc = { ejecuciones = "Ejecuciones en curso de la alerta.", segundos = "Segundos que lleva la ejecución más larga.", huerfanas = "Ejecuciones EN PROCESO sin sesión en la BD.", umbral_segundos = "Umbral de la alerta (SEGUNDOS_ALERTA_X_TIEMP_EXC); 0 = sin umbral." }
+scrapeinterval = "30s"
+ignorezeroresult = true
+request = '''
+SELECT x.alerta, x.tipo, x.modo, x.grupo,
+       COUNT(*) ejecuciones,
+       ROUND(MAX(x.dias) * 86400) segundos,
+       SUM(x.huerfana) huerfanas,
+       MAX(x.umbral) umbral_segundos
+  FROM (SELECT TO_CHAR(c.numero_alerta) alerta,
+               NVL(a.tarea_programada, '-') tipo,
+               DECODE(c.ejecutar_tiempo_real, 'R', 'tiempo_real', 'S', 'job_cola', 'motor') modo,
+               NVL(c.rsrc_group, '-') grupo,
+               GREATEST(SYSDATE - NVL(c.fecha_inicio_ejecucion, SYSDATE), 0) dias,
+               DECODE(v.client_info, NULL, 1, 0) huerfana,
+               NVL(a.segundos_alerta_x_tiemp_exc, 0) umbral
+          FROM alrt_alertas_cola c, alrt_alertas a,
+               (SELECT DISTINCT s.client_info
+                  FROM v$session s
+                 WHERE REGEXP_LIKE(s.client_info, '^[0-9]+-[0-9]+$')) v
+         WHERE c.status = 'EN PROCESO'
+           AND a.numero_alerta(+) = c.numero_alerta
+           AND v.client_info(+) = TO_CHAR(c.numero_alerta) || '-' || TO_CHAR(c.id_cola_alerta)) x
+ GROUP BY x.alerta, x.tipo, x.modo, x.grupo
+'''
+
+# Cola pendiente (STATUS = 'EN COLA' y ya ejecutable: FECHA_EJECUCION vacía o
+# pasada, el mismo criterio que PKALRT.PROCESAR_COLA_ALERTAS). Antigüedad desde
+# FECHA_EJECUCION o, si no tiene, desde FECHA_GRABACION.
+[[metric]]
+context = "alrt_cola"
+labels = [ "modo", "grupo" ]
+metricsdesc = { pendientes = "Ejecuciones de alertas esperando en la cola.", antiguedad_segundos = "Segundos que lleva esperando la más vieja." }
+scrapeinterval = "1m"
+ignorezeroresult = true
+request = '''
+SELECT DECODE(c.ejecutar_tiempo_real, 'R', 'tiempo_real', 'S', 'job_cola', 'motor') modo,
+       NVL(c.rsrc_group, '-') grupo,
+       COUNT(*) pendientes,
+       ROUND(MAX(GREATEST(SYSDATE - NVL(c.fecha_ejecucion, NVL(c.fecha_grabacion, SYSDATE)), 0)) * 86400) antiguedad_segundos
+  FROM alrt_alertas_cola c
+ WHERE c.status = 'EN COLA'
+   AND (c.fecha_ejecucion IS NULL OR c.fecha_ejecucion <= SYSDATE)
+ GROUP BY DECODE(c.ejecutar_tiempo_real, 'R', 'tiempo_real', 'S', 'job_cola', 'motor'), NVL(c.rsrc_group, '-')
+'''
+
+# Errores de la última hora en ALRT_ERRORES_LOG (el job no falla: PKALRT
+# graba el error y sigue). Alerta 0 = el motor (RUN_ALERTAS), con tipo "-".
+# ejecuciones = id de cola distintos (cada error del motor cuenta como una).
+[[metric]]
+context = "alrt_errores"
+labels = [ "alerta", "tipo" ]
+metricsdesc = { ejecuciones = "Ejecuciones de la alerta con error en la última hora.", errores = "Errores grabados en la última hora." }
+scrapeinterval = "5m"
+ignorezeroresult = true
+request = '''
+SELECT TO_CHAR(e.numero_alerta) alerta,
+       DECODE(e.numero_alerta, 0, '-', NVL((SELECT a.tarea_programada FROM alrt_alertas a WHERE a.numero_alerta = e.numero_alerta), '-')) tipo,
+       e.ejecuciones,
+       e.errores
+  FROM (SELECT NVL(l.numero_alerta, 0) numero_alerta,
+               COUNT(DISTINCT DECODE(NVL(l.numero_alerta, 0), 0, ROWIDTOCHAR(l.rowid), TO_CHAR(l.id_cola_alerta))) ejecuciones,
+               COUNT(*) errores
+          FROM alrt_errores_log l
+         WHERE l.fecha_ejecucion > SYSDATE - 1 / 24
+         GROUP BY NVL(l.numero_alerta, 0)) e
+'''
+
+# Última ejecución de cada alerta activa (ACTIVA S o P) que ya ha corrido
+# (ALRT_ALERTAS_AUX). fecha en segundos desde 1970, UTC, como top_sql.
+[[metric]]
+context = "alrt_ultima"
+labels = [ "alerta", "tipo" ]
+metricsdesc = { segundos = "Duración de la última ejecución (s).", fecha = "Fin de la última ejecución en segundos desde 1970, UTC.", umbral_segundos = "Umbral de la alerta (SEGUNDOS_ALERTA_X_TIEMP_EXC); 0 = sin umbral." }
+scrapeinterval = "5m"
+ignorezeroresult = true
+request = '''
+SELECT TO_CHAR(a.numero_alerta) alerta,
+       a.tarea_programada tipo,
+       NVL(x.segundos_ultima_ejecucion, 0) segundos,
+       ROUND((x.fecha_ult_ejecucion - TO_DATE('01-01-1970', 'DD-MM-YYYY')
+              - (SYSDATE - CAST(SYS_EXTRACT_UTC(SYSTIMESTAMP) AS DATE))) * 86400) fecha,
+       NVL(a.segundos_alerta_x_tiemp_exc, 0) umbral_segundos
+  FROM alrt_alertas a, alrt_alertas_aux x
+ WHERE x.numero_alerta = a.numero_alerta
+   AND x.fecha_ult_ejecucion IS NOT NULL
+   AND a.activa <> 'N'
+'''
+
+# Motor (siempre una fila en cada consulta), en dos [[metric]] con el mismo
+# context para que cada una falle por separado: sin el grant de
+# DBA_SCHEDULER_JOBS se siguen viendo arrancado y parada_pedida, y sin ALRT_JOB,
+# los jobs.
+# 1) ALRT_JOB: arrancado y parada pedida.
+[[metric]]
+context = "alrt_motor"
+metricsdesc = { arrancado = "1 si ALRT_JOB.ARRANCADO_JOB_ALERTAS = S.", parada_pedida = "1 si ALRT_JOB.INDICADOR_PARADA = S (parada pedida o motor parado)." }
+scrapeinterval = "1m"
+request = '''
+SELECT NVL(MAX(DECODE(a.arrancado_job_alertas, 'S', 1, 0)), 0) arrancado,
+       NVL(MAX(DECODE(a.indicador_parada, 'S', 1, 0)), 0) parada_pedida
+  FROM alrt_job a
+'''
+
+# 2) Jobs del scheduler habilitados: JOB_ALERTAS y JOB_ALERTAS_GR_<n>
+# (pkalrt.run_alertas cada 15 s) y JOB_CTRL_ALERTAS (vigilante del motor; solo
+# existe si MENU_PARAM.HORAS_CONTROL_MOTOR_ALERTAS está informado). Una sola
+# lectura de DBA_SCHEDULER_JOBS. El dueño es el del sinónimo ALRT_JOB, que existe
+# aunque falte el SELECT sobre la tabla.
+[[metric]]
+context = "alrt_motor"
+metricsdesc = { jobs_motor = "Jobs JOB_ALERTAS% habilitados.", job_control = "1 si JOB_CTRL_ALERTAS está habilitado." }
+scrapeinterval = "1m"
+request = '''
+SELECT COUNT(CASE WHEN s.job_name LIKE 'JOB\_ALERTAS%' ESCAPE '\' AND s.enabled = 'TRUE' THEN 1 END) jobs_motor,
+       COUNT(CASE WHEN s.job_name = 'JOB_CTRL_ALERTAS' AND s.enabled = 'TRUE' THEN 1 END) job_control
+  FROM dba_scheduler_jobs s
+ WHERE s.owner = NVL((SELECT y.table_owner FROM user_synonyms y WHERE y.synonym_name = 'ALRT_JOB'), USER)
+   AND (s.job_name LIKE 'JOB\_ALERTAS%' ESCAPE '\' OR s.job_name = 'JOB_CTRL_ALERTAS')
+'''
+
+# Alertas de tiempo real (T, Z) activas sin su JOB_ALERTA_<n> habilitado.
+# Fuera las de REARRANCAR_TIEMPO_REAL = 'B' (no se arrancan ni se paran con el
+# motor) y 'S' (las ha parado el motor y las rearranca al arrancar).
+# activa: ACTIVA = 'S'. activa_produccion: ACTIVA = 'P', que LIBRA solo
+# arranca en producción (pkentorno.es_bbdd_pruebas = 'N'): la regla de aviso
+# decide con el label libra_codigo_instalacion.
+[[metric]]
+context = "alrt_sin_job"
+labels = [ "alerta", "tipo" ]
+metricsdesc = { activa = "1 si la alerta tiene ACTIVA = S y no tiene su JOB_ALERTA_<n> habilitado.", activa_produccion = "1 si la alerta tiene ACTIVA = P (solo producción) y no tiene su JOB_ALERTA_<n> habilitado." }
+scrapeinterval = "1m"
+ignorezeroresult = true
+request = '''
+SELECT TO_CHAR(a.numero_alerta) alerta,
+       a.tarea_programada tipo,
+       DECODE(a.activa, 'S', 1, 0) activa,
+       DECODE(a.activa, 'P', 1, 0) activa_produccion
+  FROM alrt_alertas a,
+       (SELECT s.job_name
+          FROM dba_scheduler_jobs s
+         WHERE s.owner = NVL((SELECT y.table_owner FROM user_synonyms y WHERE y.synonym_name = 'ALRT_JOB'), USER)
+           AND s.job_name LIKE 'JOB\_ALERTA\_%' ESCAPE '\'
+           AND s.enabled = 'TRUE') j
+ WHERE a.tarea_programada IN ('T', 'Z')
+   AND a.activa IN ('S', 'P')
+   AND NVL(a.rearrancar_tiempo_real, 'N') NOT IN ('B', 'S')
+   AND j.job_name(+) = 'JOB_ALERTA_' || TO_CHAR(a.numero_alerta)
+   AND j.job_name IS NULL
+'''
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Fin del bloque de alertas de LIBRA
+# ═════════════════════════════════════════════════════════════════════════════
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Galileo y LISA: llamadas HTTP salientes de LIBRA (PK_GALILEO, GALILEO_LOG),
+# peticiones al servicio LISA (LISA_TRANSACTIONS) y sus errores internos
+# (LISA_LOG). Dashboard «Galileo · Llamadas y LISA» y alerting/galileo-lisa-alertas.yaml.
+# ─────────────────────────────────────────────────────────────────────────────
+# Solo se cuentan y clasifican llamadas, errores y tiempos: nunca se publica el
+# contenido (URL, cabeceras, peticiones, respuestas, trazas ni mensajes) ni el
+# usuario. Las etiquetas son de lista cerrada o de configuración (dispositivo
+# socket, programa LIBRA, patrón de la función LISA, operación SOAP), con top N.
+# Son tablas del esquema de LIBRA: crear_usuario_pulse.sql da SELECT y crea un
+# sinónimo privado de cada una (GALILEO_LOG, LISA_TRANSACTIONS,
+# LISA_FUNCTION_MAPPING y LISA_LOG). Sin ellos solo fallan estos colectores
+# (ORA-00942), como sesion_cerrada. No llevan el filtro de esquemas de Oracle:
+# no son datos por usuario de BD.
+# Ventana fija de 5 min (la de LISA, de 6 a 1 min atrás, para que las
+# peticiones en curso terminen). Cada serie es "lo de los últimos 5 min": en
+# Grafana, total de un rango = avg_over_time(serie[rango]) * rango / 300.
+#
+# Llamadas salientes de Galileo en los últimos 5 min por dispositivo socket,
+# programa LIBRA, si van por gal_proxy y clase de resultado (2xx, 3xx, 4xx,
+# 5xx, sin_respuesta = sin código HTTP; otro). PK_GALILEO solo graba la llamada
+# si registrar_log <> 'N' o el estado es >= 400: los errores están todos, las
+# correctas solo las de dispositivos con log. "(sin dispositivo)" = sin
+# dispositivo socket; "-" = sin programa.
+# Top 30 combinaciones dispositivo+programa por llamadas; el resto, "(otros)".
+# GALILEO_LOG solo tiene índice por ID (secuencia, crece con FECHA), no por
+# FECHA. El inicio de la ventana se busca con 8 sondas por ID (MAX(id) - 250,
+# 500 ... 32.000; MIN(id) por el índice y FECHA de esa fila) y se lee desde la
+# primera sonda más vieja que la ventana: así se leen como mucho el doble de
+# filas que las de la ventana. PK_GALILEO consume un ID por llamada aunque no la
+# grabe, así que el tope es 32.000 llamadas en 5 min (unas 100 por segundo).
+# DESAENTORNO: 136 lecturas lógicas por ejecución (3.858 con una ventana fija
+# de 20.000 IDs, que lee la tabla entera).
+[[metric]]
+context = "galileo_llamadas"
+labels = [ "dispositivo", "programa", "gal_proxy", "resultado" ]
+metricsdesc = { llamadas = "Llamadas HTTP salientes de LIBRA grabadas en GALILEO_LOG en los últimos 5 min.", segundos = "Suma de la duración de esas llamadas (FECHA_FIN_PETICION - FECHA_INICIO_PETICION), en segundos." }
+scrapeinterval = "1m"
+querytimeout = "10s"
+ignorezeroresult = true
+request = '''
+WITH ventana AS (
+  SELECT NVL(MIN(CASE WHEN p.fecha <= SYSDATE - 5 / 1440 THEN p.salto END), MAX(p.salto)) salto, MAX(p.mx) mx
+    FROM (SELECT k.salto, m.mx,
+                 (SELECT l.fecha
+                    FROM galileo_log l
+                   WHERE l.id = (SELECT MIN(x.id) FROM galileo_log x WHERE x.id >= m.mx - k.salto)) fecha
+            FROM (SELECT MAX(g.id) mx FROM galileo_log g) m,
+                 (SELECT 250 * POWER(2, LEVEL - 1) salto FROM dual CONNECT BY LEVEL <= 8) k) p
+)
+SELECT dispositivo, programa, gal_proxy, resultado, SUM(llamadas) llamadas, SUM(segundos) segundos
+  FROM (SELECT DECODE(SIGN(r.n - 30), 1, '(otros)', r.dispositivo) dispositivo,
+               DECODE(SIGN(r.n - 30), 1, '(otros)', r.programa) programa,
+               r.gal_proxy, r.resultado, r.llamadas, r.segundos
+          FROM (SELECT a.dispositivo, a.programa, a.gal_proxy, a.resultado, a.llamadas, a.segundos,
+                       DENSE_RANK() OVER (ORDER BY a.llamadas_combinacion DESC, a.dispositivo, a.programa) n
+                  FROM (SELECT g.dispositivo, g.programa, g.gal_proxy, g.resultado,
+                               COUNT(*) llamadas,
+                               SUM(g.segundos) segundos,
+                               SUM(COUNT(*)) OVER (PARTITION BY g.dispositivo, g.programa) llamadas_combinacion
+                          FROM (SELECT NVL(SUBSTR(l.dispositivo_socket, 1, 60), '(sin dispositivo)') dispositivo,
+                                       NVL(SUBSTR(l.programa, 1, 60), '-') programa,
+                                       NVL(l.gal_proxy, 'N') gal_proxy,
+                                       CASE WHEN l.status_code_respuesta IS NULL THEN 'sin_respuesta'
+                                            WHEN l.status_code_respuesta BETWEEN 200 AND 299 THEN '2xx'
+                                            WHEN l.status_code_respuesta BETWEEN 300 AND 399 THEN '3xx'
+                                            WHEN l.status_code_respuesta BETWEEN 400 AND 499 THEN '4xx'
+                                            WHEN l.status_code_respuesta BETWEEN 500 AND 599 THEN '5xx'
+                                            ELSE 'otro' END resultado,
+                                       NVL(EXTRACT(DAY FROM (l.fecha_fin_peticion - l.fecha_inicio_peticion)) * 86400
+                                           + EXTRACT(HOUR FROM (l.fecha_fin_peticion - l.fecha_inicio_peticion)) * 3600
+                                           + EXTRACT(MINUTE FROM (l.fecha_fin_peticion - l.fecha_inicio_peticion)) * 60
+                                           + EXTRACT(SECOND FROM (l.fecha_fin_peticion - l.fecha_inicio_peticion)), 0) segundos
+                                  FROM galileo_log l, ventana v
+                                 WHERE l.id > v.mx - v.salto
+                                   AND l.fecha > SYSDATE - 5 / 1440) g
+                         GROUP BY g.dispositivo, g.programa, g.gal_proxy, g.resultado) a) r)
+ GROUP BY dispositivo, programa, gal_proxy, resultado
+'''
+
+# Contador de llamadas de Galileo para increase() (galileo_llamadas es "lo de
+# los últimos 5 min" y sumarla en un rango falla si faltan lecturas). Llamadas
+# grabadas en GALILEO_LOG desde las 00:00 de hoy (hora de la BD) por dispositivo,
+# gal_proxy y resultado: crece durante el día y vuelve a 0 a medianoche, que
+# increase() toma como reinicio. Se pierde lo que entre la última lectura antes
+# de medianoche y las 00:00 (como mucho 5 min al día).
+# Para que increase() no pierda la primera llamada de una serie nueva, salen
+# siempre, a 0 si no hay, las 6 clases de resultado de cada dispositivo y
+# gal_proxy con llamadas desde ayer: el primer 5xx de un dispositivo conocido
+# suma desde 0. Solo se pierde la primera lectura de un dispositivo sin
+# llamadas en dos días. Top 40 dispositivos; el resto, "(otros)". El corte es
+# fijo durante el día para que "(otros)" solo crezca (si un dispositivo entrara
+# o saliera del top, bajaría y increase() lo tomaría por un reinicio): se ordena
+# por las llamadas de AYER, que ya no cambian, y los dispositivos sin llamadas
+# ayer van detrás por su primera llamada de hoy (MIN(id)), así que uno nuevo
+# nunca desplaza a otro: entra al final, en el top si queda hueco.
+# Mismas sondas por ID que galileo_llamadas, hasta 16 millones de ID atrás
+# (dos días a 90 llamadas por segundo). Cada 5 min: lee las filas de dos días.
+# En Grafana: sum(increase(oracledb_galileo_contador_llamadas_total[$__range])).
+[[metric]]
+context = "galileo_contador"
+labels = [ "dispositivo", "gal_proxy", "resultado" ]
+metricsdesc = { llamadas_total = "Llamadas HTTP salientes de LIBRA grabadas en GALILEO_LOG desde las 00:00 de hoy (contador; vuelve a 0 a medianoche)." }
+metricstype = { llamadas_total = "counter" }
+scrapeinterval = "5m"
+querytimeout = "20s"
+request = '''
+WITH ventana AS (
+  SELECT NVL(MIN(CASE WHEN p.fecha < TRUNC(SYSDATE) - 1 THEN p.salto END), MAX(p.salto)) salto, MAX(p.mx) mx
+    FROM (SELECT k.salto, m.mx,
+                 (SELECT l.fecha
+                    FROM galileo_log l
+                   WHERE l.id = (SELECT MIN(x.id) FROM galileo_log x WHERE x.id >= m.mx - k.salto)) fecha
+            FROM (SELECT MAX(g.id) mx FROM galileo_log g) m,
+                 (SELECT 250 * POWER(2, LEVEL - 1) salto FROM dual CONNECT BY LEVEL <= 17) k) p
+),
+llamadas AS (
+  SELECT NVL(SUBSTR(l.dispositivo_socket, 1, 60), '(sin dispositivo)') dispositivo,
+         NVL(l.gal_proxy, 'N') gal_proxy,
+         CASE WHEN l.status_code_respuesta IS NULL THEN 'sin_respuesta'
+              WHEN l.status_code_respuesta BETWEEN 200 AND 299 THEN '2xx'
+              WHEN l.status_code_respuesta BETWEEN 300 AND 399 THEN '3xx'
+              WHEN l.status_code_respuesta BETWEEN 400 AND 499 THEN '4xx'
+              WHEN l.status_code_respuesta BETWEEN 500 AND 599 THEN '5xx'
+              ELSE 'otro' END resultado,
+         CASE WHEN l.fecha >= TRUNC(SYSDATE) THEN 1 ELSE 0 END hoy,
+         l.id
+    FROM galileo_log l, ventana v
+   WHERE l.id > v.mx - v.salto
+     AND l.fecha >= TRUNC(SYSDATE) - 1
+),
+dispositivos AS (
+  SELECT d.dispositivo, DECODE(SIGN(d.n - 40), 1, '(otros)', d.dispositivo) etiqueta
+    FROM (SELECT c.dispositivo,
+                 ROW_NUMBER() OVER (ORDER BY SUM(1 - c.hoy) DESC,
+                                             CASE WHEN SUM(1 - c.hoy) > 0 THEN 0 ELSE MIN(c.id) END,
+                                             c.dispositivo) n
+            FROM llamadas c
+           GROUP BY c.dispositivo) d
+),
+clases AS (
+  SELECT DECODE(LEVEL, 1, '2xx', 2, '3xx', 3, '4xx', 4, '5xx', 5, 'sin_respuesta', 'otro') resultado
+    FROM dual
+ CONNECT BY LEVEL <= 6
+),
+series AS (
+  SELECT DISTINCT d.etiqueta dispositivo, c.gal_proxy
+    FROM llamadas c, dispositivos d
+   WHERE d.dispositivo = c.dispositivo
+)
+SELECT s.dispositivo, s.gal_proxy, k.resultado,
+       NVL((SELECT SUM(c.hoy)
+              FROM llamadas c, dispositivos d
+             WHERE d.dispositivo = c.dispositivo
+               AND d.etiqueta = s.dispositivo
+               AND c.gal_proxy = s.gal_proxy
+               AND c.resultado = k.resultado), 0) llamadas_total
+  FROM series s, clases k
+'''
+
+# Peticiones a LISA recibidas entre hace 6 y hace 1 min, por función, si
+# acabaron en error (STATUS_ERROR) y TIPO (tal cual en LISA_TRANSACTIONS; "-" =
+# vacío). funcion = patrón de LISA_FUNCTION_MAPPING por ID_FUNCTION (PK): el
+# FUNCTION_ALIAS de la petición lleva los valores de la ruta REST (ids, fechas)
+# y ni se acota ni se debe publicar. "(sin mapeo)" = petición sin función
+# identificada. Dos mapeos con el mismo alias se suman.
+# segundos = RESPONSE_TIME - RECEPTION_TIME; segundos_bd = BD_END_TIME -
+# BD_INIT_TIME (0 si LISA no llegó a la BD; nunca más que el total);
+# segundos_fuera_bd = la diferencia (servicio LISA, red, serialización).
+# sin_respuesta = sin RESPONSE_TIME (en curso o cortada): no suman tiempo.
+# Funciones: unión del top 20 por peticiones, por errores y por segundos; el
+# resto, "(otras)". Índice por RECEPTION_DATE: 2 lecturas lógicas en
+# DESAENTORNO.
+[[metric]]
+context = "lisa_peticiones"
+labels = [ "funcion", "error", "tipo" ]
+metricsdesc = { peticiones = "Peticiones a LISA en la ventana de 5 min.", sin_respuesta = "Peticiones sin hora de respuesta (en curso o cortadas).", segundos = "Tiempo total de respuesta de LISA, en segundos.", segundos_bd = "Tiempo en la BD (BD_END_TIME - BD_INIT_TIME), en segundos.", segundos_fuera_bd = "Tiempo fuera de la BD (total menos BD), en segundos." }
+scrapeinterval = "5m"
+querytimeout = "10s"
+ignorezeroresult = true
+request = '''
+SELECT funcion, error, tipo, SUM(peticiones) peticiones, SUM(sin_respuesta) sin_respuesta,
+       SUM(segundos) segundos, SUM(segundos_bd) segundos_bd, SUM(segundos) - SUM(segundos_bd) segundos_fuera_bd
+  FROM (SELECT CASE s.clave
+                 WHEN -1 THEN '(otras)'
+                 WHEN 0 THEN '(sin mapeo)'
+                 ELSE NVL((SELECT SUBSTR(m.function_alias, 1, 100) FROM lisa_function_mapping m WHERE m.id = s.clave), '#' || TO_CHAR(s.clave))
+               END funcion,
+               s.error, s.tipo, s.peticiones, s.sin_respuesta, s.segundos, s.segundos_bd
+  FROM (SELECT f.clave, f.error, f.tipo,
+               SUM(f.peticiones) peticiones, SUM(f.sin_respuesta) sin_respuesta,
+               SUM(f.segundos) segundos, SUM(f.segundos_bd) segundos_bd
+          FROM (SELECT CASE WHEN a.n_peticiones <= 20 OR a.n_errores <= 20 OR a.n_segundos <= 20 THEN NVL(a.id_function, 0) ELSE -1 END clave,
+                       a.error, a.tipo, a.peticiones, a.sin_respuesta, a.segundos, a.segundos_bd
+                  FROM (SELECT b.id_function, b.error, b.tipo, b.peticiones, b.sin_respuesta, b.segundos, b.segundos_bd,
+                               DENSE_RANK() OVER (ORDER BY b.peticiones_funcion DESC, b.id_function) n_peticiones,
+                               DENSE_RANK() OVER (ORDER BY b.errores_funcion DESC, b.id_function) + DECODE(b.errores_funcion, 0, 1000, 0) n_errores,
+                               DENSE_RANK() OVER (ORDER BY b.segundos_funcion DESC, b.id_function) n_segundos
+                          FROM (SELECT t.id_function, t.error, t.tipo,
+                                       COUNT(*) peticiones,
+                                       SUM(t.sin_respuesta) sin_respuesta,
+                                       SUM(t.segundos) segundos,
+                                       SUM(LEAST(t.segundos_bd, t.segundos)) segundos_bd,
+                                       SUM(COUNT(*)) OVER (PARTITION BY t.id_function) peticiones_funcion,
+                                       SUM(SUM(DECODE(t.error, 'S', 1, 0))) OVER (PARTITION BY t.id_function) errores_funcion,
+                                       SUM(SUM(t.segundos)) OVER (PARTITION BY t.id_function) segundos_funcion
+                                  FROM (SELECT x.id_function,
+                                               NVL(x.status_error, 'N') error,
+                                               NVL(x.tipo, '-') tipo,
+                                               DECODE(x.response_time, NULL, 1, 0) sin_respuesta,
+                                               GREATEST(NVL(EXTRACT(DAY FROM (x.response_time - x.reception_time)) * 86400
+                                                            + EXTRACT(HOUR FROM (x.response_time - x.reception_time)) * 3600
+                                                            + EXTRACT(MINUTE FROM (x.response_time - x.reception_time)) * 60
+                                                            + EXTRACT(SECOND FROM (x.response_time - x.reception_time)), 0), 0) segundos,
+                                               GREATEST(NVL(EXTRACT(DAY FROM (x.bd_end_time - x.bd_init_time)) * 86400
+                                                            + EXTRACT(HOUR FROM (x.bd_end_time - x.bd_init_time)) * 3600
+                                                            + EXTRACT(MINUTE FROM (x.bd_end_time - x.bd_init_time)) * 60
+                                                            + EXTRACT(SECOND FROM (x.bd_end_time - x.bd_init_time)), 0), 0) segundos_bd
+                                          FROM lisa_transactions x
+                                         WHERE x.reception_date >= SYSDATE - 6 / 1440
+                                           AND x.reception_date < SYSDATE - 1 / 1440) t
+                                 GROUP BY t.id_function, t.error, t.tipo) b) a) f
+         GROUP BY f.clave, f.error, f.tipo) s)
+ GROUP BY funcion, error, tipo
+'''
+
+# Errores internos del servicio LISA (LISA_LOG) de los últimos 5 min por
+# operación SOAP y prioridad. "-" = sin operación. Top 20 operaciones; el
+# resto, "(otras)". Sin índice por LOG_DATE: la ventana se busca por ID (PK)
+# con 8 sondas (MAX(id) - 50 ... 6.400), como galileo_llamadas. 75 lecturas
+# lógicas en DESAENTORNO.
+[[metric]]
+context = "lisa_log"
+labels = [ "operacion", "prioridad" ]
+metricsdesc = { errores = "Registros de LISA_LOG en los últimos 5 min." }
+scrapeinterval = "5m"
+querytimeout = "10s"
+ignorezeroresult = true
+request = '''
+WITH ventana AS (
+  SELECT NVL(MIN(CASE WHEN p.fecha <= SYSDATE - 5 / 1440 THEN p.salto END), MAX(p.salto)) salto, MAX(p.mx) mx
+    FROM (SELECT k.salto, m.mx,
+                 (SELECT l.log_date
+                    FROM lisa_log l
+                   WHERE l.id = (SELECT MIN(x.id) FROM lisa_log x WHERE x.id >= m.mx - k.salto)
+                     AND ROWNUM = 1) fecha
+            FROM (SELECT MAX(g.id) mx FROM lisa_log g) m,
+                 (SELECT 50 * POWER(2, LEVEL - 1) salto FROM dual CONNECT BY LEVEL <= 8) k) p
+)
+SELECT DECODE(SIGN(r.n - 20), 1, '(otras)', r.operacion) operacion, r.prioridad, SUM(r.errores) errores
+  FROM (SELECT a.operacion, a.prioridad, a.errores,
+               DENSE_RANK() OVER (ORDER BY a.errores_operacion DESC, a.operacion) n
+          FROM (SELECT NVL(SUBSTR(l.soap_op, 1, 100), '-') operacion,
+                       NVL(SUBSTR(l.priority, 1, 20), '-') prioridad,
+                       COUNT(*) errores,
+                       SUM(COUNT(*)) OVER (PARTITION BY NVL(SUBSTR(l.soap_op, 1, 100), '-')) errores_operacion
+                  FROM lisa_log l, ventana v
+                 WHERE l.id > v.mx - v.salto
+                   AND l.log_date > SYSDATE - 5 / 1440
+                 GROUP BY NVL(SUBSTR(l.soap_op, 1, 100), '-'), NVL(SUBSTR(l.priority, 1, 20), '-')) a) r
+ GROUP BY DECODE(SIGN(r.n - 20), 1, '(otras)', r.operacion), r.prioridad
+'''
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Cada 1 h (consultas de diccionario caras)
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Sesiones cerradas en las últimas 24 h (pestaña "Histórico de Sesiones
+# Cerradas" de U_BDBLQ). KILL_SESSION_LOG es del esquema de la aplicación: el
+# script crear_usuario_pulse.sql crea un sinónimo privado para el usuario de
+# monitorización. Sin él esta consulta falla (ORA-00942) y el panel queda vacío.
+[[metric]]
+context = "sesion_cerrada"
+labels = [ "fecha", "usuario", "origen", "programa", "client_info", "modulo", "maquina", "usuario_so", "objeto", "bloquea", "bloqueada" ]
+metricsdesc = { info = "Sesión cerrada desde LIBRA en las últimas 24 h (origen B: U_BDBLQ, I: inactividad, P: borrado de port)." }
+scrapeinterval = "5m"
+ignorezeroresult = true
+request = '''
+SELECT fecha, usuario, origen, programa, client_info, modulo, maquina, usuario_so, objeto, bloquea, bloqueada, 1 info
+  FROM (SELECT TO_CHAR(k.fecha, 'YYYY-MM-DD HH24:MI:SS') fecha,
+               NVL(k.usuario, '-') usuario,
+               NVL(k.origen, '-') origen,
+               NVL(SUBSTR(k.programa, 1, 48), '-') programa,
+               NVL(SUBSTR(k.client_info, 1, 100), '-') client_info,
+               NVL(SUBSTR(k.module, 1, 48), '-') modulo,
+               NVL(SUBSTR(k.machine, 1, 64), '-') maquina,
+               NVL(SUBSTR(k.osuser, 1, 30), '-') usuario_so,
+               NVL(TRIM(k.object_type || ' ' || k.object_name), '-') objeto,
+               NVL(k.bloquea, '-') bloquea,
+               NVL(k.bloqueado, '-') bloqueada
+          FROM kill_session_log k
+         WHERE k.fecha > SYSDATE - 1
+           AND NOT EXISTS (SELECT 1 FROM all_users u WHERE u.username = k.usuario AND u.oracle_maintained = 'Y')
+         ORDER BY k.fecha DESC)
+ WHERE ROWNUM <= 100
+'''
+
+# Top 20 segmentos por tamaño, sin los de esquemas de Oracle
+[[metric]]
+context = "segmento"
+labels = [ "propietario", "segmento", "tipo" ]
+metricsdesc = { bytes = "Tamaño del segmento en bytes." }
+scrapeinterval = "1h"
+querytimeout = "30s"
+request = '''
+SELECT propietario, segmento, tipo, bytes
+  FROM (SELECT g.owner propietario,
+               g.segment_name segmento,
+               g.segment_type tipo,
+               SUM(g.bytes) bytes
+          FROM dba_segments g
+         WHERE NOT EXISTS (SELECT 1 FROM all_users u WHERE u.username = g.owner AND u.oracle_maintained = 'Y')
+         GROUP BY g.owner, g.segment_name, g.segment_type
+         ORDER BY SUM(g.bytes) DESC)
+ WHERE ROWNUM <= 20
+'''
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Nombre de los segmentos LOB del top de segmento (SYS_LOB...$$ y SYS_IL...$$)
+# como TABLA.COLUMNA (LOB) o TABLA.COLUMNA (índice LOB), por DBA_LOBS. Bloque
+# propio: DBA_LOBS es un grant nuevo y, sin él, solo falla este colector.
+# Valor 1 (información): en Grafana se cruza con segmento_bytes por
+# propietario y segmento: ... * on (database, propietario, segmento)
+# group_left (lob) oracledb_segmento_lob_info. Mismo top 20 que segmento.
+# DBA_LOBS se busca por igualdad (segment_name y, si no, index_name): con un OR
+# la consulta tarda 4,6 s en DESAENTORNO; así, 0,8 s (0,6 s el top solo).
+# ─────────────────────────────────────────────────────────────────────────────
+[[metric]]
+context = "segmento_lob"
+labels = [ "propietario", "segmento", "lob" ]
+metricsdesc = { info = "Tabla y columna de un segmento LOB del top de segmentos." }
+scrapeinterval = "1h"
+querytimeout = "30s"
+ignorezeroresult = true
+request = '''
+SELECT y.propietario, y.segmento, y.lob, 1 info
+  FROM (SELECT x.propietario, x.segmento,
+               COALESCE((SELECT l.table_name || '.' || l.column_name || ' (LOB)'
+                           FROM dba_lobs l
+                          WHERE l.owner = x.propietario
+                            AND l.segment_name = x.segmento
+                            AND ROWNUM = 1),
+                        (SELECT l.table_name || '.' || l.column_name || ' (índice LOB)'
+                           FROM dba_lobs l
+                          WHERE l.owner = x.propietario
+                            AND l.index_name = x.segmento
+                            AND ROWNUM = 1)) lob
+          FROM (SELECT propietario, segmento, tipo
+                  FROM (SELECT g.owner propietario,
+                               g.segment_name segmento,
+                               g.segment_type tipo,
+                               SUM(g.bytes) bytes
+                          FROM dba_segments g
+                         WHERE NOT EXISTS (SELECT 1 FROM all_users u WHERE u.username = g.owner AND u.oracle_maintained = 'Y')
+                         GROUP BY g.owner, g.segment_name, g.segment_type
+                         ORDER BY SUM(g.bytes) DESC)
+                 WHERE ROWNUM <= 20) x
+         WHERE x.tipo LIKE 'LOB%') y
+ WHERE y.lob IS NOT NULL
+'''
+# ─────────────────────────────────────────────────────────────────────────────
+# Fin del bloque de segmento_lob
+# ─────────────────────────────────────────────────────────────────────────────
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Dashboard Oracle · Statspack: secciones del informe Statspack a partir de las
+# vistas v$ (acumulados desde el arranque; en Grafana, increase()/rate()).
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Eventos de espera (Top Timed Events), sin la clase Idle
+[[metric]]
+context = "eventos"
+labels = [ "evento", "clase" ]
+metricsdesc = { esperas = "Esperas acumuladas del evento.", tiempo_us = "Tiempo acumulado esperado en el evento, en microsegundos.", timeouts = "Esperas acumuladas del evento que acabaron por tiempo." }
+metricstype = { esperas = "counter", tiempo_us = "counter", timeouts = "counter" }
+scrapeinterval = "1m"
+querytimeout = "10s"
+request = '''
+SELECT e.event evento,
+       e.wait_class clase,
+       e.total_waits esperas,
+       e.time_waited_micro tiempo_us,
+       e.total_timeouts timeouts
+  FROM v$system_event e
+ WHERE e.wait_class <> 'Idle'
+   AND e.total_waits > 0
+'''
+
+# Segmentos (Segments by ...): los 20 con más valor de cada estadística.
+# Primero el top en V$SEGSTAT; los nombres, por object_id con subconsultas
+# escalares (un join con DBA_OBJECTS la recorre entera: 1,3 s y 110.000
+# lecturas lógicas en el playground, frente a 0,2 s y 1.600 así).
+# Sin los segmentos de esquemas de Oracle, quitados antes del top. También
+# por object_id y ROWNUM = 1: un NOT EXISTS con DBA_OBJECTS y ALL_USERS hace un
+# anti-join con DBA_OBJECTS entera (30 veces más lecturas lógicas, +50 % de
+# tiempo); así, +10 % de tiempo en DESAENTORNO. El NVL deja los objetos ya
+# borrados (sin fila en DBA_OBJECTS), y ALL_USERS.USERNAME nunca es NULL.
+[[metric]]
+context = "segmento_estadistica"
+labels = [ "propietario", "objeto", "subobjeto", "tipo", "estadistica" ]
+metricsdesc = { valor = "Valor acumulado de V$SEGSTAT desde el arranque para el segmento y la estadística." }
+metricstype = { valor = "counter" }
+scrapeinterval = "5m"
+querytimeout = "10s"
+ignorezeroresult = true
+request = '''
+SELECT NVL((SELECT o.owner FROM dba_objects o WHERE o.object_id = t.obj# AND ROWNUM = 1), '-') propietario,
+       NVL((SELECT o.object_name FROM dba_objects o WHERE o.object_id = t.obj# AND ROWNUM = 1), '#' || TO_CHAR(t.obj#)) objeto,
+       NVL((SELECT o.subobject_name FROM dba_objects o WHERE o.object_id = t.obj# AND ROWNUM = 1), '-') subobjeto,
+       NVL((SELECT o.object_type FROM dba_objects o WHERE o.object_id = t.obj# AND ROWNUM = 1), '-') tipo,
+       DECODE(t.statistic_name,
+              'logical reads', 'lecturas_logicas',
+              'physical reads', 'lecturas_fisicas',
+              'physical writes', 'escrituras_fisicas',
+              'row lock waits', 'esperas_bloqueo_fila',
+              'ITL waits', 'esperas_itl',
+              'buffer busy waits', 'esperas_buffer_ocupado') estadistica,
+       t.value valor
+  FROM (SELECT s.obj#,
+               s.statistic_name,
+               SUM(s.value) value,
+               ROW_NUMBER() OVER (PARTITION BY s.statistic_name ORDER BY SUM(s.value) DESC) n
+          FROM v$segstat s
+         WHERE s.statistic_name IN ('logical reads', 'physical reads', 'physical writes',
+                                    'row lock waits', 'ITL waits', 'buffer busy waits')
+           AND s.value > 0
+           AND NVL((SELECT o.owner FROM dba_objects o WHERE o.object_id = s.obj# AND ROWNUM = 1), '-') NOT IN (SELECT u.username FROM all_users u WHERE u.oracle_maintained = 'Y')
+         GROUP BY s.obj#, s.statistic_name) t
+ WHERE t.n <= 20
+'''
+
+# E/S por fichero de datos y temporal (Tablespace/File IO Stats), hasta 200
+[[metric]]
+context = "fichero_es"
+labels = [ "tablespace", "fichero", "tipo" ]
+metricsdesc = { lecturas = "Lecturas físicas acumuladas.", escrituras = "Escrituras físicas acumuladas.", bloques_leidos = "Bloques leídos acumulados.", bloques_escritos = "Bloques escritos acumulados.", tiempo_lectura_cs = "Tiempo de lectura acumulado, en centésimas de segundo.", tiempo_escritura_cs = "Tiempo de escritura acumulado, en centésimas de segundo." }
+metricstype = { lecturas = "counter", escrituras = "counter", bloques_leidos = "counter", bloques_escritos = "counter", tiempo_lectura_cs = "counter", tiempo_escritura_cs = "counter" }
+scrapeinterval = "5m"
+querytimeout = "10s"
+request = '''
+SELECT tablespace, fichero, tipo, lecturas, escrituras, bloques_leidos, bloques_escritos,
+       tiempo_lectura_cs, tiempo_escritura_cs
+  FROM (SELECT t.name tablespace,
+               REGEXP_SUBSTR(d.name, '[^/\]+$') fichero,
+               'datos' tipo,
+               f.phyrds lecturas,
+               f.phywrts escrituras,
+               f.phyblkrd bloques_leidos,
+               f.phyblkwrt bloques_escritos,
+               f.readtim tiempo_lectura_cs,
+               f.writetim tiempo_escritura_cs
+          FROM v$filestat f, v$datafile d, v$tablespace t
+         WHERE d.file# = f.file#
+           AND t.ts# = d.ts#
+           AND t.con_id = d.con_id
+        UNION ALL
+        SELECT t.name tablespace,
+               REGEXP_SUBSTR(d.name, '[^/\]+$') fichero,
+               'temporal' tipo,
+               f.phyrds lecturas,
+               f.phywrts escrituras,
+               f.phyblkrd bloques_leidos,
+               f.phyblkwrt bloques_escritos,
+               f.readtim tiempo_lectura_cs,
+               f.writetim tiempo_escritura_cs
+          FROM v$tempstat f, v$tempfile d, v$tablespace t
+         WHERE d.file# = f.file#
+           AND t.ts# = d.ts#
+           AND t.con_id = d.con_id
+         ORDER BY lecturas DESC)
+ WHERE ROWNUM <= 200
+'''
+
+# Latches (Latch Activity / Sleep Breakdown): los 20 que más duermen
+# (o más fallan si ninguno duerme). Toda la instancia.
+# grupo: instancia
+[[metric]]
+context = "latch"
+labels = [ "latch" ]
+metricsdesc = { peticiones = "Peticiones acumuladas (gets).", fallos = "Peticiones acumuladas que no obtuvieron el latch a la primera (misses).", sleeps = "Veces acumuladas que se durmió esperando el latch.", tiempo_espera_us = "Tiempo acumulado esperando el latch, en microsegundos." }
+metricstype = { peticiones = "counter", fallos = "counter", sleeps = "counter", tiempo_espera_us = "counter" }
+scrapeinterval = "5m"
+querytimeout = "10s"
+ignorezeroresult = true
+request = '''
+SELECT latch, peticiones, fallos, sleeps, tiempo_espera_us
+  FROM (SELECT l.name latch,
+               l.gets peticiones,
+               l.misses fallos,
+               l.sleeps sleeps,
+               l.wait_time tiempo_espera_us
+          FROM v$latch l
+         WHERE l.misses > 0
+         ORDER BY l.sleeps DESC, l.misses DESC)
+ WHERE ROWNUM <= 20
+'''
+
+# Undo (Undo Segment Summary): el último intervalo cerrado de V$UNDOSTAT (10 min).
+# La fila más reciente es el intervalo en curso, a medias: se lee la anterior.
+[[metric]]
+context = "undo"
+metricsdesc = { bloques = "Bloques de undo consumidos en el intervalo.", transacciones = "Transacciones en el intervalo.", consulta_max_seg = "Consulta más larga del intervalo, en segundos.", errores_snapshot_too_old = "Errores ORA-01555 (snapshot too old) en el intervalo.", errores_sin_espacio = "Errores por falta de espacio de undo en el intervalo." }
+scrapeinterval = "5m"
+querytimeout = "10s"
+request = '''
+SELECT u.bloques, u.transacciones, u.consulta_max_seg, u.errores_snapshot_too_old,
+       u.errores_sin_espacio
+  FROM (SELECT x.undoblks bloques,
+               x.txncount transacciones,
+               x.maxquerylen consulta_max_seg,
+               x.ssolderrcnt errores_snapshot_too_old,
+               x.nospaceerrcnt errores_sin_espacio,
+               ROW_NUMBER() OVER (ORDER BY x.end_time DESC) n
+          FROM v$undostat x) u
+ WHERE u.n = 2
+'''
+
+# Library cache (Library Cache Activity), por espacio de nombres
+[[metric]]
+context = "libreria"
+labels = [ "espacio" ]
+metricsdesc = { peticiones = "Peticiones acumuladas (gets).", aciertos = "Peticiones acumuladas que encontraron el objeto en memoria (gethits).", pins = "Pins acumulados.", pin_aciertos = "Pins acumulados que encontraron el objeto en memoria.", recargas = "Recargas acumuladas (reloads).", invalidaciones = "Invalidaciones acumuladas." }
+metricstype = { peticiones = "counter", aciertos = "counter", pins = "counter", pin_aciertos = "counter", recargas = "counter", invalidaciones = "counter" }
+scrapeinterval = "5m"
+querytimeout = "10s"
+request = '''
+SELECT c.namespace espacio,
+       c.gets peticiones,
+       c.gethits aciertos,
+       c.pins pins,
+       c.pinhits pin_aciertos,
+       c.reloads recargas,
+       c.invalidations invalidaciones
+  FROM v$librarycache c
+'''

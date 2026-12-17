@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>LIBRA Pulse · Iniciar sesión</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+         font-family: "Segoe UI", Roboto, Helvetica, Arial, sans-serif; background: #111217; color: #ccccdc; }
+  main { width: 100%; max-width: 380px; margin: 16px; padding: 32px 28px; background: #181b1f;
+         border: 1px solid #2c3235; border-radius: 8px; }
+  h1 { margin: 0 0 4px; font-size: 1.5rem; color: #ffffff; }
+  h1 span { color: #ff8833; }
+  .subtitulo { margin: 0 0 24px; font-size: 0.9rem; color: #8e8e9e; }
+  .aviso { margin: 0 0 20px; font-size: 0.9rem; line-height: 1.4; }
+  .aviso strong { color: #ffffff; }
+  .error { margin: 0 0 20px; padding: 10px 12px; border-radius: 4px; background: #3b1f22;
+           border: 1px solid #d10e5c; color: #ffb3c4; font-size: 0.9rem; }
+  label { display: block; margin: 0 0 6px; font-size: 0.85rem; font-weight: 600; }
+  input[type=text], input[type=password] { width: 100%; margin: 0 0 16px; padding: 9px 10px; font-size: 1rem;
+         color: #ccccdc; background: #0b0c0e; border: 1px solid #2c3235; border-radius: 4px; }
+  input:focus { outline: 2px solid #3d71d9; outline-offset: 1px; }
+  button { width: 100%; padding: 10px; font-size: 1rem; font-weight: 600; color: #ffffff; background: #3d71d9;
+           border: 0; border-radius: 4px; cursor: pointer; }
+  button:hover { background: #5a8af0; }
+  .pie { margin: 20px 0 0; font-size: 0.8rem; color: #8e8e9e; line-height: 1.4; }
+</style>
+</head>
+<body>
+<main>
+  <h1>LIBRA <span>Pulse</span></h1>
+  <p class="subtitulo">Iniciar sesión con tu usuario de Pulse</p>
+  <p class="aviso"><strong>$cliente</strong> quiere acceder a las métricas, logs, trazas, dashboards y alertas de este Pulse en tu nombre (solo lectura). Al terminar se volverá a <strong>$destino</strong>.</p>
+  $error
+  <form method="post" action="/authorize" autocomplete="on">
+    <input type="hidden" name="peticion" value="$peticion">
+    <label for="usuario">Usuario o email</label>
+    <input type="text" id="usuario" name="usuario" value="$usuario" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus>
+    <label for="password">Contraseña</label>
+    <input type="password" id="password" name="password" autocomplete="current-password" required>
+    <button type="submit">Iniciar sesión y autorizar</button>
+  </form>
+  <p class="pie">Si no esperabas esta petición, cierra esta página. Nunca escribas tu contraseña de Pulse en otra web.</p>
+</main>
+</body>
+</html>
